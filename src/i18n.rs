@@ -69,7 +69,6 @@ pub struct Strings {
     pub mouse_motion_sync: String,
     pub mouse_angle_snapping: String,
     pub mouse_ripple_control: String,
-    pub mouse_apply_btn: String,
 
     // Headset tab
     pub headset_none: String,
@@ -81,7 +80,6 @@ pub struct Strings {
     pub headset_sidetone_on: String,
     pub headset_sidetone_vol: String,
     pub headset_auto_off: String,
-    pub headset_apply_btn: String,
 
     // Auto profile tab
     pub auto_heading: String,

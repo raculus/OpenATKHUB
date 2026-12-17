@@ -3,6 +3,7 @@ use crate::autostart;
 use crate::config::{AppConfig, ProfileRule, ThemeMode, WEB_DRIVER_URL};
 use crate::i18n::{self, Strings};
 use crate::monitor::{self, ActiveWindowInfo};
+use crate::protocol::bolutek::HeadsetStatus;
 use crate::protocol::compx::MouseSettings;
 use crate::protocol::DeviceKind;
 use crate::state::{BackendHandle, DeviceRuntime, StatusEvent, WorkerCommand};
@@ -30,6 +31,121 @@ enum Tab {
     Settings,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeadsetDraft {
+    eq_mode: u8,
+    surround_71: bool,
+    spatial_sound: bool,
+    sidetone_on: bool,
+    sidetone_volume: u8,
+    auto_power_off: u8,
+}
+
+impl Default for HeadsetDraft {
+    fn default() -> Self {
+        Self {
+            eq_mode: 0,
+            surround_71: false,
+            spatial_sound: false,
+            sidetone_on: false,
+            sidetone_volume: 5,
+            auto_power_off: 10,
+        }
+    }
+}
+
+impl HeadsetDraft {
+    fn from_status(st: &HeadsetStatus) -> Self {
+        Self {
+            eq_mode: st.eq_mode,
+            surround_71: st.surround_71,
+            spatial_sound: st.spatial_sound,
+            sidetone_on: st.sidetone_on,
+            sidetone_volume: st.sidetone_volume,
+            auto_power_off: st.auto_power_off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditAction {
+    None,
+    Commit,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct WidgetInteraction {
+    changed: bool,
+    has_focus: bool,
+    lost_focus: bool,
+    dragged: bool,
+    pointer_down: bool,
+    escape_pressed: bool,
+}
+
+impl WidgetInteraction {
+    fn from_response(resp: &egui::Response, ui: &egui::Ui) -> Self {
+        Self {
+            changed: resp.changed(),
+            has_focus: resp.has_focus(),
+            lost_focus: resp.lost_focus(),
+            dragged: resp.dragged(),
+            pointer_down: resp.is_pointer_button_down_on(),
+            escape_pressed: ui.input(|i| i.key_pressed(egui::Key::Escape)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ContinuousEditTracker {
+    active_key: Option<u32>,
+    dirty: bool,
+}
+
+impl ContinuousEditTracker {
+    fn reset(&mut self) {
+        self.active_key = None;
+        self.dirty = false;
+    }
+
+    fn observe(&mut self, key: u32, resp: &egui::Response, ui: &egui::Ui) -> EditAction {
+        self.observe_interaction(key, WidgetInteraction::from_response(resp, ui))
+    }
+
+    fn observe_interaction(&mut self, key: u32, state: WidgetInteraction) -> EditAction {
+        let is_active = state.has_focus || state.dragged || state.pointer_down;
+
+        if state.changed {
+            if is_active {
+                self.active_key = Some(key);
+                self.dirty = true;
+                return EditAction::None;
+            }
+            if self.active_key == Some(key) {
+                self.reset();
+            }
+            return EditAction::Commit;
+        }
+
+        if self.active_key == Some(key) {
+            if state.lost_focus && state.escape_pressed {
+                self.reset();
+                return EditAction::Cancel;
+            }
+            if !is_active {
+                let was_dirty = self.dirty;
+                self.reset();
+                if was_dirty {
+                    return EditAction::Commit;
+                }
+            }
+        }
+
+        EditAction::None
+    }
+}
+
 pub struct OpenAtkApp {
     backend: BackendHandle,
     tray_shared: Option<Arc<TraySharedState>>,
@@ -38,16 +154,15 @@ pub struct OpenAtkApp {
     selected_mouse_path: Option<String>,
     selected_headset_path: Option<String>,
     mouse_draft: Option<MouseSettings>,
+    mouse_committed: Option<MouseSettings>,
     mouse_draft_loaded_for: Option<String>,
-    headset_eq: u8,
-    headset_surround_71: bool,
-    headset_spatial: bool,
-    headset_sidetone_on: bool,
-    headset_sidetone_vol: u8,
-    headset_auto_off: u8,
+    mouse_edit: ContinuousEditTracker,
+    headset_draft: HeadsetDraft,
+    headset_committed: HeadsetDraft,
     headset_draft_loaded_for: Option<String>,
+    headset_edit: ContinuousEditTracker,
     cfg_draft: AppConfig,
-    pending_config_save_at: Option<Instant>,
+    cfg_edit: ContinuousEditTracker,
     editing_rule_idx: Option<usize>,
     new_rule_name: String,
     new_rule_exe: String,
@@ -115,16 +230,15 @@ impl OpenAtkApp {
             selected_mouse_path: None,
             selected_headset_path: None,
             mouse_draft: None,
+            mouse_committed: None,
             mouse_draft_loaded_for: None,
-            headset_eq: 0,
-            headset_surround_71: false,
-            headset_spatial: false,
-            headset_sidetone_on: false,
-            headset_sidetone_vol: 5,
-            headset_auto_off: 10,
+            mouse_edit: ContinuousEditTracker::default(),
+            headset_draft: HeadsetDraft::default(),
+            headset_committed: HeadsetDraft::default(),
             headset_draft_loaded_for: None,
+            headset_edit: ContinuousEditTracker::default(),
             cfg_draft,
-            pending_config_save_at: None,
+            cfg_edit: ContinuousEditTracker::default(),
             editing_rule_idx: None,
             new_rule_name: String::new(),
             new_rule_exe: String::new(),
@@ -194,9 +308,12 @@ impl OpenAtkApp {
         if let Some(ref mp) = self.selected_mouse_path {
             if self.mouse_draft_loaded_for.as_deref() != Some(mp.as_str()) {
                 self.mouse_draft = None;
+                self.mouse_committed = None;
+                self.mouse_edit.reset();
                 if let Some(m) = devices.iter().find(|d| &d.info.path_display == mp) {
                     if let Some(ref ms) = m.mouse_settings {
                         self.mouse_draft = Some(ms.clone());
+                        self.mouse_committed = Some(ms.clone());
                         self.mouse_draft_loaded_for = Some(mp.clone());
                     }
                 }
@@ -205,14 +322,12 @@ impl OpenAtkApp {
 
         if let Some(ref hp) = self.selected_headset_path {
             if self.headset_draft_loaded_for.as_deref() != Some(hp.as_str()) {
+                self.headset_edit.reset();
                 if let Some(h) = devices.iter().find(|d| &d.info.path_display == hp) {
                     if let Some(ref st) = h.headset_status {
-                        self.headset_eq = st.eq_mode;
-                        self.headset_surround_71 = st.surround_71;
-                        self.headset_spatial = st.spatial_sound;
-                        self.headset_sidetone_on = st.sidetone_on;
-                        self.headset_sidetone_vol = st.sidetone_volume;
-                        self.headset_auto_off = st.auto_power_off;
+                        let loaded = HeadsetDraft::from_status(st);
+                        self.headset_draft = loaded.clone();
+                        self.headset_committed = loaded;
                         self.headset_draft_loaded_for = Some(hp.clone());
                     }
                 }
@@ -223,7 +338,9 @@ impl OpenAtkApp {
 
 impl Drop for OpenAtkApp {
     fn drop(&mut self) {
-        if self.pending_config_save_at.is_some() {
+        self.flush_pending_mouse_settings();
+        self.flush_pending_headset_settings();
+        if self.cfg_edit.dirty {
             self.save_config();
         }
         tray::shutdown();
@@ -232,8 +349,6 @@ impl Drop for OpenAtkApp {
 
 impl eframe::App for OpenAtkApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.flush_pending_config_save_if_due();
-
         // Hide after frame 0 completes because eframe calls window.set_visible(true) after the first frame.
         if self.start_minimized && !self.did_initial_hide {
             if self.initial_frame_done {
@@ -248,7 +363,9 @@ impl eframe::App for OpenAtkApp {
 
         // Intercept window close button -> hide to tray unless Quit was clicked
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.pending_config_save_at.is_some() {
+            self.flush_pending_mouse_settings();
+            self.flush_pending_headset_settings();
+            if self.cfg_edit.dirty {
                 self.save_config();
             }
             if !self.quitting && self.tray_shared.is_some() {
@@ -290,6 +407,8 @@ impl eframe::App for OpenAtkApp {
             if shared.draft_dirty.swap(false, Ordering::AcqRel) {
                 self.mouse_draft_loaded_for = None;
                 self.headset_draft_loaded_for = None;
+                self.mouse_edit.reset();
+                self.headset_edit.reset();
             }
         }
 
@@ -374,6 +493,8 @@ impl eframe::App for OpenAtkApp {
                         if titlebar_action_button(ui, icons::REFRESH, &s.btn_refresh, &pal).clicked() {
                             self.mouse_draft_loaded_for = None;
                             self.headset_draft_loaded_for = None;
+                            self.mouse_edit.reset();
+                            self.headset_edit.reset();
                             let _ = self.backend.cmd_tx.send(WorkerCommand::RefreshAll);
                         }
 
@@ -416,6 +537,8 @@ impl eframe::App for OpenAtkApp {
             });
 
         // Navigation tab bar
+        let mut requested_tab: Option<Tab> = None;
+        let display_tab = self.tab;
         egui::TopBottomPanel::top("top_nav")
             .frame(
                 egui::Frame::none()
@@ -430,9 +553,9 @@ impl eframe::App for OpenAtkApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    nav_tab(ui, &mut self.tab, Tab::Devices, icons::DEVICES, &s.tab_devices, &pal);
-                    nav_tab(ui, &mut self.tab, Tab::AutoProfile, icons::AUTO_PROFILE, &s.tab_auto_profile, &pal);
-                    nav_tab(ui, &mut self.tab, Tab::Settings, icons::SETTINGS, &s.tab_settings, &pal);
+                    nav_tab(ui, display_tab, &mut requested_tab, Tab::Devices, icons::DEVICES, &s.tab_devices, &pal);
+                    nav_tab(ui, display_tab, &mut requested_tab, Tab::AutoProfile, icons::AUTO_PROFILE, &s.tab_auto_profile, &pal);
+                    nav_tab(ui, display_tab, &mut requested_tab, Tab::Settings, icons::SETTINGS, &s.tab_settings, &pal);
                 });
             });
 
@@ -483,20 +606,24 @@ impl eframe::App for OpenAtkApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
                         Tab::Devices => self.render_devices_tab(ui, &snap.devices, &s, &pal),
-                        Tab::Mouse => self.render_mouse_tab(ui, &snap.devices, &s, &pal),
-                        Tab::Headset => self.render_headset_tab(ui, &snap.devices, &s, &pal),
+                        Tab::Mouse => self.render_mouse_tab(ui, &snap.devices, &mut requested_tab, &s, &pal),
+                        Tab::Headset => self.render_headset_tab(ui, &snap.devices, &mut requested_tab, &s, &pal),
                         Tab::AutoProfile => self.render_auto_profile_tab(ui, &snap.current_foreground, &s, &pal),
                         Tab::Settings => self.render_settings_tab(ui, &s, &pal),
                     });
             });
 
+        if let Some(target) = requested_tab {
+            if target != self.tab {
+                self.flush_pending_edits_for_tab(self.tab);
+                self.tab = target;
+                ctx.request_repaint();
+            }
+        }
+
         self.render_web_driver_warning_modal(ctx, &s, &pal);
 
-        if self.pending_config_save_at.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(320));
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(750));
-        }
+        ctx.request_repaint_after(Duration::from_millis(750));
     }
 }
 
@@ -682,21 +809,21 @@ impl OpenAtkApp {
                 .iter()
                 .find(|d| d.info.path_display == path)
                 .and_then(|d| d.mouse_settings.clone());
+            self.mouse_committed = self.mouse_draft.clone();
+            self.mouse_edit.reset();
             self.mouse_draft_loaded_for = self.mouse_draft.as_ref().map(|_| path);
             self.tab = Tab::Mouse;
         } else if let Some(path) = jump_to_headset {
             self.selected_headset_path = Some(path.clone());
+            self.headset_edit.reset();
             if let Some(st) = devices
                 .iter()
                 .find(|d| d.info.path_display == path)
                 .and_then(|d| d.headset_status.as_ref())
             {
-                self.headset_eq = st.eq_mode;
-                self.headset_surround_71 = st.surround_71;
-                self.headset_spatial = st.spatial_sound;
-                self.headset_sidetone_on = st.sidetone_on;
-                self.headset_sidetone_vol = st.sidetone_volume;
-                self.headset_auto_off = st.auto_power_off;
+                let loaded = HeadsetDraft::from_status(st);
+                self.headset_draft = loaded.clone();
+                self.headset_committed = loaded;
                 self.headset_draft_loaded_for = Some(path);
             } else {
                 self.headset_draft_loaded_for = None;
@@ -708,11 +835,18 @@ impl OpenAtkApp {
         }
     }
 
-    fn render_mouse_tab(&mut self, ui: &mut egui::Ui, devices: &[DeviceRuntime], s: &Strings, pal: &Palette) {
+    fn render_mouse_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        devices: &[DeviceRuntime],
+        requested_tab: &mut Option<Tab>,
+        s: &Strings,
+        pal: &Palette,
+    ) {
         let mice: Vec<&DeviceRuntime> = devices.iter().filter(|d| d.info.kind == DeviceKind::Mouse).collect();
         if mice.is_empty() {
             if subtle_button(ui, icons::BACK, &s.btn_back, pal).clicked() {
-                self.tab = Tab::Devices;
+                *requested_tab = Some(Tab::Devices);
                 return;
             }
             ui.add_space(8.0);
@@ -732,7 +866,6 @@ impl OpenAtkApp {
             return;
         };
 
-        let mut go_back = false;
         if let Some(m) = mice.iter().find(|d| &d.info.path_display == path) {
             ui.horizontal(|ui| {
                 device_icon_badge(ui, DeviceKind::Mouse, m.battery.as_ref().is_none_or(|b| b.is_online), pal);
@@ -754,15 +887,11 @@ impl OpenAtkApp {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if subtle_button(ui, icons::BACK, &s.btn_back, pal).clicked() {
-                        go_back = true;
+                        *requested_tab = Some(Tab::Devices);
                     }
                 });
             });
             ui.add_space(8.0);
-        }
-        if go_back {
-            self.tab = Tab::Devices;
-            return;
         }
 
         let Some(ref mut draft) = self.mouse_draft else {
@@ -772,19 +901,20 @@ impl OpenAtkApp {
             return;
         };
 
+        let mut apply_now = false;
+        let mut cancel_edit = false;
+        let mut switch_profile: Option<u8> = None;
+
         // Card 1: Profile & Polling Rate
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&s.mouse_onboard_profile).strong().color(pal.text_primary));
                 ui.add_space(6.0);
                 for p in 0..4u8 {
-                    if pill_button(ui, draft.profile == p, &s.fmt1(&s.mouse_profile_tpl, &(p + 1)), pal).clicked() {
-                        draft.profile = p;
-                        let _ = self.backend.cmd_tx.send(WorkerCommand::SetMouseProfile {
-                            path: path.clone(),
-                            profile: p,
-                        });
-                        self.mouse_draft_loaded_for = None;
+                    if pill_button(ui, draft.profile == p, &s.fmt1(&s.mouse_profile_tpl, &(p + 1)), pal).clicked()
+                        && draft.profile != p
+                    {
+                        switch_profile = Some(p);
                     }
                 }
             });
@@ -794,8 +924,11 @@ impl OpenAtkApp {
                 ui.label(egui::RichText::new(&s.mouse_polling_rate).strong().color(pal.text_primary));
                 ui.add_space(6.0);
                 for hz in [125u16, 250, 500, 1000, 2000, 4000, 8000] {
-                    if pill_button(ui, draft.polling_rate_hz == hz, &format!("{hz}"), pal).clicked() {
+                    if pill_button(ui, draft.polling_rate_hz == hz, &format!("{hz}"), pal).clicked()
+                        && draft.polling_rate_hz != hz
+                    {
                         draft.polling_rate_hz = hz;
+                        apply_now = true;
                     }
                 }
             });
@@ -807,11 +940,17 @@ impl OpenAtkApp {
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&s.mouse_dpi_stages).strong().color(pal.text_primary));
-                if accent_slider(ui, egui::Slider::new(&mut draft.dpi_stages_count, 1..=8), pal).changed() {
+                let stages_resp = accent_slider(ui, egui::Slider::new(&mut draft.dpi_stages_count, 1..=8), pal);
+                if stages_resp.changed() {
                     draft.dpi_values.resize(draft.dpi_stages_count as usize, (800, 800));
                     if draft.current_dpi_stage >= draft.dpi_stages_count {
                         draft.current_dpi_stage = draft.dpi_stages_count - 1;
                     }
+                }
+                match self.mouse_edit.observe(1, &stages_resp, ui) {
+                    EditAction::Commit => apply_now = true,
+                    EditAction::Cancel => cancel_edit = true,
+                    EditAction::None => {}
                 }
             });
             ui.label(egui::RichText::new(&s.mouse_dpi_stage_hint).size(12.0).color(pal.text_muted));
@@ -833,17 +972,28 @@ impl OpenAtkApp {
                                 pal,
                             )
                             .clicked()
+                                && draft.current_dpi_stage != i as u8
                             {
                                 draft.current_dpi_stage = i as u8;
+                                apply_now = true;
                             }
                             let (ref mut x, ref mut y) = draft.dpi_values[i];
                             let mut val = *x;
-                            if ui
-                                .add(egui::DragValue::new(&mut val).speed(50).range(50..=30000).suffix(" DPI"))
-                                .changed()
-                            {
+                            let dpi_resp = ui.add(
+                                egui::DragValue::new(&mut val)
+                                    .speed(50)
+                                    .range(50..=30000)
+                                    .suffix(" DPI")
+                                    .update_while_editing(false),
+                            );
+                            if dpi_resp.changed() {
                                 *x = val;
                                 *y = val;
+                            }
+                            match self.mouse_edit.observe(100 + i as u32, &dpi_resp, ui) {
+                                EditAction::Commit => apply_now = true,
+                                EditAction::Cancel => cancel_edit = true,
+                                EditAction::None => {}
                             }
                         });
                         if i % 2 == 1 {
@@ -859,77 +1009,123 @@ impl OpenAtkApp {
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&s.mouse_debounce).color(pal.text_primary));
-                accent_slider(ui, egui::Slider::new(&mut draft.debounce_ms, 0..=20), pal);
+                let resp = accent_slider(ui, egui::Slider::new(&mut draft.debounce_ms, 0..=20), pal);
+                match self.mouse_edit.observe(2, &resp, ui) {
+                    EditAction::Commit => apply_now = true,
+                    EditAction::Cancel => cancel_edit = true,
+                    EditAction::None => {}
+                }
             });
 
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&s.mouse_lod).color(pal.text_primary));
                 if draft.lod >= 7 {
-                    accent_slider(
+                    let resp = accent_slider(
                         ui,
                         egui::Slider::new(&mut draft.lod, 7..=17)
                             .custom_formatter(|v, _| format!("{:.1}mm", v / 10.0)),
                         pal,
                     );
+                    match self.mouse_edit.observe(3, &resp, ui) {
+                        EditAction::Commit => apply_now = true,
+                        EditAction::Cancel => cancel_edit = true,
+                        EditAction::None => {}
+                    }
                 } else {
-                    if pill_button(ui, draft.lod == 0, &s.mouse_lod_low, pal).clicked() {
-                        draft.lod = 0;
-                    }
-                    if pill_button(ui, draft.lod == 1, &s.mouse_lod_mid, pal).clicked() {
-                        draft.lod = 1;
-                    }
-                    if pill_button(ui, draft.lod == 2, &s.mouse_lod_high, pal).clicked() {
-                        draft.lod = 2;
+                    for (val, label) in [
+                        (0u8, &s.mouse_lod_low),
+                        (1, &s.mouse_lod_mid),
+                        (2, &s.mouse_lod_high),
+                    ] {
+                        if pill_button(ui, draft.lod == val, label, pal).clicked() && draft.lod != val {
+                            draft.lod = val;
+                            apply_now = true;
+                        }
                     }
                 }
             });
 
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(&s.mouse_sensor_mode).color(pal.text_primary));
-                if pill_button(ui, draft.sensor_mode == 0, &s.mouse_sensor_lp, pal).clicked() {
-                    draft.sensor_mode = 0;
-                }
-                if pill_button(ui, draft.sensor_mode == 1, &s.mouse_sensor_hp, pal).clicked() {
-                    draft.sensor_mode = 1;
-                }
-                if pill_button(ui, draft.sensor_mode == 2, &s.mouse_sensor_corded, pal).clicked() {
-                    draft.sensor_mode = 2;
+                for (val, label) in [
+                    (0u8, &s.mouse_sensor_lp),
+                    (1, &s.mouse_sensor_hp),
+                    (2, &s.mouse_sensor_corded),
+                ] {
+                    if pill_button(ui, draft.sensor_mode == val, label, pal).clicked() && draft.sensor_mode != val {
+                        draft.sensor_mode = val;
+                        apply_now = true;
+                    }
                 }
             });
 
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&s.mouse_sleep_time).color(pal.text_primary));
-                accent_slider(
+                let resp = accent_slider(
                     ui,
                     egui::Slider::new(&mut draft.sleep_time_sec, 10..=1800).step_by(10.0),
                     pal,
                 );
+                match self.mouse_edit.observe(4, &resp, ui) {
+                    EditAction::Commit => apply_now = true,
+                    EditAction::Cancel => cancel_edit = true,
+                    EditAction::None => {}
+                }
             });
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut draft.motion_sync, &s.mouse_motion_sync);
-                ui.checkbox(&mut draft.angle_snapping, &s.mouse_angle_snapping);
-                ui.checkbox(&mut draft.ripple_control, &s.mouse_ripple_control);
+                if ui.checkbox(&mut draft.motion_sync, &s.mouse_motion_sync).changed() {
+                    apply_now = true;
+                }
+                if ui.checkbox(&mut draft.angle_snapping, &s.mouse_angle_snapping).changed() {
+                    apply_now = true;
+                }
+                if ui.checkbox(&mut draft.ripple_control, &s.mouse_ripple_control).changed() {
+                    apply_now = true;
+                }
             });
         });
 
-        ui.add_space(10.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            if primary_button(ui, &s.mouse_apply_btn, pal).clicked() {
-                let _ = self.backend.cmd_tx.send(WorkerCommand::ApplyMouseSettings {
-                    path: path.clone(),
-                    settings: draft.clone(),
-                });
+        if cancel_edit && !apply_now {
+            if let Some(ref committed) = self.mouse_committed {
+                *draft = committed.clone();
             }
-        });
+        }
+        if apply_now && self.mouse_committed.as_ref() != Some(&*draft) {
+            let settings = draft.clone();
+            self.mouse_committed = Some(settings.clone());
+            self.mouse_edit.reset();
+            let _ = self.backend.cmd_tx.send(WorkerCommand::ApplyMouseSettings {
+                path: path.clone(),
+                settings,
+            });
+        }
+        if let Some(p) = switch_profile {
+            if let Some(ref mut d) = self.mouse_draft {
+                d.profile = p;
+            }
+            let _ = self.backend.cmd_tx.send(WorkerCommand::SetMouseProfile {
+                path: path.clone(),
+                profile: p,
+            });
+            self.mouse_draft_loaded_for = None;
+            self.mouse_edit.reset();
+        }
     }
 
-    fn render_headset_tab(&mut self, ui: &mut egui::Ui, devices: &[DeviceRuntime], s: &Strings, pal: &Palette) {
+    fn render_headset_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        devices: &[DeviceRuntime],
+        requested_tab: &mut Option<Tab>,
+        s: &Strings,
+        pal: &Palette,
+    ) {
         let headsets: Vec<&DeviceRuntime> = devices.iter().filter(|d| d.info.kind == DeviceKind::Headset).collect();
         if headsets.is_empty() {
             if subtle_button(ui, icons::BACK, &s.btn_back, pal).clicked() {
-                self.tab = Tab::Devices;
+                *requested_tab = Some(Tab::Devices);
                 return;
             }
             ui.add_space(8.0);
@@ -947,7 +1143,6 @@ impl OpenAtkApp {
         let Some(ref path) = self.selected_headset_path.clone() else {
             return;
         };
-        let mut go_back = false;
         let selected_headset = headsets.iter().find(|d| &d.info.path_display == path);
         if let Some(h) = selected_headset {
             let is_online = h.battery.as_ref().is_none_or(|b| b.is_online);
@@ -973,14 +1168,10 @@ impl OpenAtkApp {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if subtle_button(ui, icons::BACK, &s.btn_back, pal).clicked() {
-                        go_back = true;
+                        *requested_tab = Some(Tab::Devices);
                     }
                 });
             });
-            if go_back {
-                self.tab = Tab::Devices;
-                return;
-            }
             if !is_online {
                 ui.add_space(8.0);
                 section_card(ui, pal, |ui| {
@@ -993,47 +1184,61 @@ impl OpenAtkApp {
             ui.add_space(8.0);
         }
 
+        let mut apply_now = false;
+        let mut cancel_edit = false;
+
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&s.headset_eq_mode).strong().color(pal.text_primary));
                 ui.add_space(6.0);
                 for (val, label) in [(0u8, "Game 1"), (1, "Game 2"), (2, "Custom")] {
-                    if pill_button(ui, self.headset_eq == val, label, pal).clicked() {
-                        self.headset_eq = val;
+                    if pill_button(ui, self.headset_draft.eq_mode == val, label, pal).clicked()
+                        && self.headset_draft.eq_mode != val
+                    {
+                        self.headset_draft.eq_mode = val;
+                        apply_now = true;
                     }
                 }
             });
 
             ui.add_space(6.0);
-            ui.checkbox(&mut self.headset_surround_71, &s.headset_surround_71);
-            ui.checkbox(&mut self.headset_spatial, &s.headset_spatial_sound);
-            ui.checkbox(&mut self.headset_sidetone_on, &s.headset_sidetone_on);
+            if ui.checkbox(&mut self.headset_draft.surround_71, &s.headset_surround_71).changed() {
+                apply_now = true;
+            }
+            if ui.checkbox(&mut self.headset_draft.spatial_sound, &s.headset_spatial_sound).changed() {
+                apply_now = true;
+            }
+            if ui.checkbox(&mut self.headset_draft.sidetone_on, &s.headset_sidetone_on).changed() {
+                apply_now = true;
+            }
             ui.add_space(4.0);
 
             ui.horizontal(|ui| {
                 ui.label(&s.headset_sidetone_vol);
-                accent_slider(ui, egui::Slider::new(&mut self.headset_sidetone_vol, 0..=15), pal);
+                let resp = accent_slider(ui, egui::Slider::new(&mut self.headset_draft.sidetone_volume, 0..=15), pal);
+                match self.headset_edit.observe(1, &resp, ui) {
+                    EditAction::Commit => apply_now = true,
+                    EditAction::Cancel => cancel_edit = true,
+                    EditAction::None => {}
+                }
             });
             ui.horizontal(|ui| {
                 ui.label(&s.headset_auto_off);
-                accent_slider(ui, egui::Slider::new(&mut self.headset_auto_off, 0..=60), pal);
+                let resp = accent_slider(ui, egui::Slider::new(&mut self.headset_draft.auto_power_off, 0..=60), pal);
+                match self.headset_edit.observe(2, &resp, ui) {
+                    EditAction::Commit => apply_now = true,
+                    EditAction::Cancel => cancel_edit = true,
+                    EditAction::None => {}
+                }
             });
         });
 
-        ui.add_space(10.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            if primary_button(ui, &s.headset_apply_btn, pal).clicked() {
-                let _ = self.backend.cmd_tx.send(WorkerCommand::ApplyHeadsetSettings {
-                    path: path.clone(),
-                    eq_mode: self.headset_eq,
-                    surround_71: self.headset_surround_71,
-                    spatial_sound: self.headset_spatial,
-                    sidetone_on: self.headset_sidetone_on,
-                    sidetone_volume: self.headset_sidetone_vol,
-                    auto_power_off: self.headset_auto_off,
-                });
-            }
-        });
+        if cancel_edit && !apply_now {
+            self.headset_draft = self.headset_committed.clone();
+        }
+        if apply_now && self.headset_draft != self.headset_committed {
+            self.send_headset_settings(path);
+        }
     }
 
     fn render_auto_profile_tab(&mut self, ui: &mut egui::Ui, current_fg: &str, s: &Strings, pal: &Palette) {
@@ -1062,7 +1267,7 @@ impl OpenAtkApp {
             ui.horizontal(|ui| {
                 ui.label(&s.auto_debounce);
                 let resp = accent_slider(ui, egui::Slider::new(&mut self.cfg_draft.debounce_ms, 100..=1500), pal);
-                self.handle_slider_autosave(&resp);
+                self.handle_config_slider(1, &resp, ui);
             });
             ui.label(
                 egui::RichText::new(s.fmt1(&s.auto_current_fg_tpl, &current_fg))
@@ -1362,12 +1567,12 @@ impl OpenAtkApp {
             ui.horizontal(|ui| {
                 ui.label(&s.settings_battery_threshold);
                 let resp = accent_slider(ui, egui::Slider::new(&mut self.cfg_draft.battery_alert.threshold, 5..=50), pal);
-                self.handle_slider_autosave(&resp);
+                self.handle_config_slider(2, &resp, ui);
             });
             ui.horizontal(|ui| {
                 ui.label(&s.settings_battery_span);
                 let resp = accent_slider(ui, egui::Slider::new(&mut self.cfg_draft.battery_alert.level_span, 1..=20), pal);
-                self.handle_slider_autosave(&resp);
+                self.handle_config_slider(3, &resp, ui);
             });
             ui.horizontal(|ui| {
                 ui.label(&s.settings_poll_interval);
@@ -1376,7 +1581,7 @@ impl OpenAtkApp {
                     egui::Slider::new(&mut self.cfg_draft.battery_alert.poll_interval_secs, 15..=600),
                     pal,
                 );
-                self.handle_slider_autosave(&resp);
+                self.handle_config_slider(4, &resp, ui);
             });
         });
 
@@ -1420,25 +1625,71 @@ impl OpenAtkApp {
     }
 
     fn save_config(&mut self) {
-        self.pending_config_save_at = None;
+        self.cfg_edit.reset();
         let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
     }
 
-    fn handle_slider_autosave(&mut self, resp: &egui::Response) {
-        if resp.changed() {
-            self.pending_config_save_at = Some(Instant::now());
-        }
-        if self.pending_config_save_at.is_some() && (resp.drag_stopped() || resp.lost_focus()) {
-            self.save_config();
+    fn handle_config_slider(&mut self, key: u32, resp: &egui::Response, ui: &egui::Ui) {
+        match self.cfg_edit.observe(key, resp, ui) {
+            EditAction::Commit => self.save_config(),
+            EditAction::Cancel => {
+                self.cfg_draft = self.backend.snapshot.lock().unwrap().config.clone();
+            }
+            EditAction::None => {}
         }
     }
 
-    fn flush_pending_config_save_if_due(&mut self) {
-        if self
-            .pending_config_save_at
-            .is_some_and(|t| t.elapsed() >= Duration::from_millis(300))
-        {
-            self.save_config();
+    fn send_headset_settings(&mut self, path: &str) {
+        self.headset_committed = self.headset_draft.clone();
+        self.headset_edit.reset();
+        let _ = self.backend.cmd_tx.send(WorkerCommand::ApplyHeadsetSettings {
+            path: path.to_string(),
+            eq_mode: self.headset_draft.eq_mode,
+            surround_71: self.headset_draft.surround_71,
+            spatial_sound: self.headset_draft.spatial_sound,
+            sidetone_on: self.headset_draft.sidetone_on,
+            sidetone_volume: self.headset_draft.sidetone_volume,
+            auto_power_off: self.headset_draft.auto_power_off,
+        });
+    }
+
+    fn flush_pending_mouse_settings(&mut self) {
+        if self.mouse_edit.dirty {
+            self.mouse_edit.reset();
+            if let (Some(ref path), Some(ref draft)) = (&self.selected_mouse_path, &self.mouse_draft) {
+                if self.mouse_committed.as_ref() != Some(draft) {
+                    let settings = draft.clone();
+                    self.mouse_committed = Some(settings.clone());
+                    let _ = self.backend.cmd_tx.send(WorkerCommand::ApplyMouseSettings {
+                        path: path.clone(),
+                        settings,
+                    });
+                }
+            }
+        }
+    }
+
+    fn flush_pending_headset_settings(&mut self) {
+        if self.headset_edit.dirty {
+            self.headset_edit.reset();
+            if let Some(path) = self.selected_headset_path.clone() {
+                if self.headset_draft != self.headset_committed {
+                    self.send_headset_settings(&path);
+                }
+            }
+        }
+    }
+
+    fn flush_pending_edits_for_tab(&mut self, tab: Tab) {
+        match tab {
+            Tab::Mouse => self.flush_pending_mouse_settings(),
+            Tab::Headset => self.flush_pending_headset_settings(),
+            Tab::AutoProfile | Tab::Settings => {
+                if self.cfg_edit.dirty {
+                    self.save_config();
+                }
+            }
+            Tab::Devices => {}
         }
     }
 
@@ -1795,9 +2046,17 @@ fn clickable_device_card(
         .inner
 }
 
-fn nav_tab(ui: &mut egui::Ui, current: &mut Tab, target: Tab, icon: &str, label: &str, pal: &Palette) {
-    let selected = *current == target
-        || (target == Tab::Devices && matches!(*current, Tab::Mouse | Tab::Headset));
+fn nav_tab(
+    ui: &mut egui::Ui,
+    current: Tab,
+    requested_tab: &mut Option<Tab>,
+    target: Tab,
+    icon: &str,
+    label: &str,
+    pal: &Palette,
+) {
+    let selected = current == target
+        || (target == Tab::Devices && matches!(current, Tab::Mouse | Tab::Headset));
     let mut job = egui::text::LayoutJob::default();
     let fg = if selected { pal.accent_text } else { pal.text_secondary };
     job.append(
@@ -1831,7 +2090,7 @@ fn nav_tab(ui: &mut egui::Ui, current: &mut Tab, target: Tab, icon: &str, label:
         .rounding(7.0)
         .min_size(egui::vec2(0.0, 28.0));
     if ui.add(btn).clicked() {
-        *current = target;
+        *requested_tab = Some(target);
     }
 }
 
@@ -2185,7 +2444,7 @@ fn install_fonts(ctx: &egui::Context) {
 mod tests {
     use super::{
         build_profile_rule, remove_rule_with_edit_tracking, truncate_chars,
-        upsert_rule_with_edit_tracking,
+        upsert_rule_with_edit_tracking, ContinuousEditTracker, EditAction, WidgetInteraction,
     };
     use crate::config::ProfileRule;
 
@@ -2257,5 +2516,146 @@ mod tests {
         assert!(remove_rule_with_edit_tracking(&mut rules, &mut editing, 1));
         assert_eq!(editing, None);
         assert_eq!(rules.len(), 1);
+    }
+
+    #[test]
+    fn test_continuous_edit_waits_while_typing_then_commits_on_blur() {
+        let mut tracker = ContinuousEditTracker::default();
+        // Focus gained, no value change yet
+        assert_eq!(
+            tracker.observe_interaction(
+                1,
+                WidgetInteraction {
+                    has_focus: true,
+                    ..Default::default()
+                }
+            ),
+            EditAction::None
+        );
+        // Keystroke 1 ('1') while focused -> must NOT commit
+        assert_eq!(
+            tracker.observe_interaction(
+                1,
+                WidgetInteraction {
+                    changed: true,
+                    has_focus: true,
+                    ..Default::default()
+                }
+            ),
+            EditAction::None
+        );
+        // Idle frame while still focused -> must NOT commit
+        assert_eq!(
+            tracker.observe_interaction(
+                1,
+                WidgetInteraction {
+                    has_focus: true,
+                    ..Default::default()
+                }
+            ),
+            EditAction::None
+        );
+        // Keystroke 2 ('2') while focused -> must NOT commit
+        assert_eq!(
+            tracker.observe_interaction(
+                1,
+                WidgetInteraction {
+                    changed: true,
+                    has_focus: true,
+                    ..Default::default()
+                }
+            ),
+            EditAction::None
+        );
+        // User presses Enter or clicks away -> lost focus without Escape -> Commit!
+        assert_eq!(
+            tracker.observe_interaction(
+                1,
+                WidgetInteraction {
+                    lost_focus: true,
+                    ..Default::default()
+                }
+            ),
+            EditAction::Commit
+        );
+        assert!(!tracker.dirty);
+    }
+
+    #[test]
+    fn test_continuous_edit_cancels_on_escape() {
+        let mut tracker = ContinuousEditTracker::default();
+        assert_eq!(
+            tracker.observe_interaction(
+                2,
+                WidgetInteraction {
+                    changed: true,
+                    has_focus: true,
+                    ..Default::default()
+                }
+            ),
+            EditAction::None
+        );
+        assert_eq!(
+            tracker.observe_interaction(
+                2,
+                WidgetInteraction {
+                    lost_focus: true,
+                    escape_pressed: true,
+                    ..Default::default()
+                }
+            ),
+            EditAction::Cancel
+        );
+        assert!(!tracker.dirty);
+    }
+
+    #[test]
+    fn test_continuous_edit_waits_during_drag_and_commits_on_release() {
+        let mut tracker = ContinuousEditTracker::default();
+        assert_eq!(
+            tracker.observe_interaction(
+                3,
+                WidgetInteraction {
+                    changed: true,
+                    dragged: true,
+                    pointer_down: true,
+                    ..Default::default()
+                }
+            ),
+            EditAction::None
+        );
+        assert_eq!(
+            tracker.observe_interaction(
+                3,
+                WidgetInteraction {
+                    dragged: true,
+                    pointer_down: true,
+                    ..Default::default()
+                }
+            ),
+            EditAction::None
+        );
+        assert_eq!(
+            tracker.observe_interaction(3, WidgetInteraction::default()),
+            EditAction::Commit
+        );
+    }
+
+    #[test]
+    fn test_continuous_edit_immediate_commit_when_not_active() {
+        let mut tracker = ContinuousEditTracker::default();
+        // e.g. DragValue with update_while_editing(false) committing on blur/Enter
+        assert_eq!(
+            tracker.observe_interaction(
+                100,
+                WidgetInteraction {
+                    changed: true,
+                    lost_focus: true,
+                    ..Default::default()
+                }
+            ),
+            EditAction::Commit
+        );
+        assert!(!tracker.dirty);
     }
 }

@@ -49,7 +49,6 @@
     "mouse_motion_sync": "모션 싱크 (Motion Sync)",
     "mouse_angle_snapping": "직선 보정 (Angle Snapping)",
     "mouse_ripple_control": "리플 제어 (Ripple Control)",
-    "mouse_apply_btn": "마우스에 설정 적용",
 
     "headset_none": "연결된 ATK 헤드셋이 없습니다.",
     "headset_heading_tpl": "헤드셋 설정 - {0}",
@@ -60,7 +59,6 @@
     "headset_sidetone_on": "마이크 모니터링 (Sidetone)",
     "headset_sidetone_vol": "Sidetone 볼륨:",
     "headset_auto_off": "자동 전원 끄기 (분, 0=끔):",
-    "headset_apply_btn": "헤드셋에 설정 적용",
 
     "auto_heading": "자동 프로필 전환",
     "auto_enable": "자동 프로필 전환 활성화",
