@@ -5,7 +5,9 @@ mod monitor;
 mod notify;
 mod protocol;
 mod state;
+mod theme;
 mod tray;
+mod tray_popup;
 mod ui;
 
 use protocol::bolutek::BolutekClient;
@@ -162,10 +164,17 @@ fn main() {
     let start_minimized = args.iter().any(|a| a == "--minimized");
     let backend = state::spawn_backend();
 
+    let (icon_rgba, icon_w, icon_h) = tray::app_icon_rgba();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([660.0, 520.0])
-            .with_min_inner_size([520.0, 420.0])
+            .with_inner_size([740.0, 580.0])
+            .with_min_inner_size([560.0, 440.0])
+            .with_decorations(false)
+            .with_icon(std::sync::Arc::new(eframe::egui::IconData {
+                rgba: icon_rgba,
+                width: icon_w,
+                height: icon_h,
+            }))
             .with_title("OpenATKHUB"),
         ..Default::default()
     };

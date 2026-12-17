@@ -94,6 +94,10 @@
     "settings_autostart": "Launch minimized to tray on Windows startup",
     "settings_language": "Language:",
     "settings_reload_languages": "Reload Languages",
+    "settings_theme": "Theme:",
+    "theme_auto": "Auto (System)",
+    "theme_light": "Light",
+    "theme_dark": "Dark",
     "settings_use_web_driver": "Use Web Driver (configure device details at https://hub.atk.pro/ — minimal mode)",
     "settings_suppress_web_warning": "Don't show warning before opening Web Driver URL",
 
@@ -107,6 +111,7 @@
     "web_driver_open_failed_tpl": "Failed to open web browser: {0}",
 
     "tray_open": "Open OpenATKHUB",
+    "tray_settings": "Open Settings",
     "tray_refresh": "Refresh Devices",
     "tray_profile_tpl": "Mouse Profile {0}",
     "tray_quit": "Quit",

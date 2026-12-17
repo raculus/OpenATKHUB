@@ -94,6 +94,10 @@
     "settings_autostart": "Windows 시작 시 트레이로 자동 실행",
     "settings_language": "언어 (Language):",
     "settings_reload_languages": "언어 다시 불러오기",
+    "settings_theme": "테마:",
+    "theme_auto": "자동 (시스템)",
+    "theme_light": "밝게",
+    "theme_dark": "어둡게",
     "settings_use_web_driver": "웹 드라이버 사용 (https://hub.atk.pro/ 에서 세부 설정 — 최소 기능 모드)",
     "settings_suppress_web_warning": "웹 드라이버 URL 열기 전 경고창 표시 안 함",
 
@@ -107,9 +111,10 @@
     "web_driver_open_failed_tpl": "웹 브라우저 열기 실패: {0}",
 
     "tray_open": "OpenATKHUB 열기",
+    "tray_settings": "설정 열기",
     "tray_refresh": "기기 새로고침",
     "tray_profile_tpl": "마우스 프로필 {0}",
-    "tray_quit": "종료",
+    "tray_quit": "앱 종료",
     "tray_tooltip_empty": "OpenATKHUB - 연결된 기기 없음",
     "tray_tooltip_sleeping": "절전/오프라인",
     "tray_tooltip_connected": "연결됨",

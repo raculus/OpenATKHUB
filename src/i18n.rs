@@ -117,6 +117,10 @@ pub struct Strings {
     pub settings_autostart: String,
     pub settings_language: String,
     pub settings_reload_languages: String,
+    pub settings_theme: String,
+    pub theme_auto: String,
+    pub theme_light: String,
+    pub theme_dark: String,
     pub settings_use_web_driver: String,
     pub settings_suppress_web_warning: String,
 
@@ -132,6 +136,7 @@ pub struct Strings {
 
     // Tray
     pub tray_open: String,
+    pub tray_settings: String,
     pub tray_refresh: String,
     pub tray_profile_tpl: String,
     pub tray_quit: String,

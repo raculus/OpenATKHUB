@@ -1,17 +1,21 @@
 use crate::autostart;
-use crate::config::{AppConfig, ProfileRule, WEB_DRIVER_URL};
+use crate::config::{AppConfig, ProfileRule, ThemeMode, WEB_DRIVER_URL};
 use crate::i18n::{self, Strings};
 use crate::monitor::{self, ActiveWindowInfo};
 use crate::protocol::compx::MouseSettings;
 use crate::protocol::DeviceKind;
-use crate::state::{BackendHandle, DeviceRuntime, WorkerCommand};
-use crate::tray::{self, TraySharedState};
+use crate::state::{BackendHandle, DeviceRuntime, StatusEvent, WorkerCommand};
+use crate::theme::{self, icons, Palette};
+use crate::tray::{
+    self, TraySharedState, TAB_REQ_DEVICES, TAB_REQ_HEADSET, TAB_REQ_MOUSE, TAB_REQ_NONE,
+    TAB_REQ_SETTINGS,
+};
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -28,6 +32,7 @@ enum Tab {
 pub struct OpenAtkApp {
     backend: BackendHandle,
     tray_shared: Option<Arc<TraySharedState>>,
+    hwnd_raw: isize,
     tab: Tab,
     selected_mouse_path: Option<String>,
     selected_headset_path: Option<String>,
@@ -55,15 +60,18 @@ pub struct OpenAtkApp {
     start_minimized: bool,
     initial_frame_done: bool,
     did_initial_hide: bool,
+    window_hidden: bool,
     quitting: bool,
     show_web_driver_warning: bool,
     web_driver_dont_warn_draft: bool,
     web_driver_open_error: Option<String>,
+    applied_dark: Option<bool>,
+    last_theme_check: Instant,
 }
 
 impl OpenAtkApp {
     pub fn new(cc: &eframe::CreationContext<'_>, backend: BackendHandle, start_minimized: bool) -> Self {
-        install_korean_font(&cc.egui_ctx);
+        install_fonts(&cc.egui_ctx);
         let cfg_draft = backend.snapshot.lock().unwrap().config.clone();
         let hwnd_raw = cc
             .window_handle()
@@ -73,6 +81,12 @@ impl OpenAtkApp {
                 _ => None,
             })
             .unwrap_or(0);
+
+        let dark = theme::resolve_app_dark(cfg_draft.theme);
+        theme::apply_egui_theme(&cc.egui_ctx, dark);
+        theme::set_dwm_dark_mode(hwnd_raw, dark);
+        theme::set_dwm_popup_style(hwnd_raw, dark);
+
         let tray_shared = tray::init(
             &cfg_draft.language,
             hwnd_raw,
@@ -87,6 +101,7 @@ impl OpenAtkApp {
         Self {
             backend,
             tray_shared,
+            hwnd_raw,
             tab: Tab::Devices,
             selected_mouse_path: None,
             selected_headset_path: None,
@@ -114,23 +129,54 @@ impl OpenAtkApp {
             start_minimized,
             initial_frame_done: false,
             did_initial_hide: false,
+            window_hidden: false,
             quitting: false,
             show_web_driver_warning: false,
             web_driver_dont_warn_draft: false,
             web_driver_open_error: None,
+            applied_dark: Some(dark),
+            last_theme_check: Instant::now(),
+        }
+    }
+
+    fn sync_theme(&mut self, ctx: &egui::Context, force: bool) {
+        if !force
+            && self.cfg_draft.theme == ThemeMode::Auto
+            && self.last_theme_check.elapsed() < Duration::from_secs(1)
+        {
+            return;
+        }
+        self.last_theme_check = Instant::now();
+        let dark = theme::resolve_app_dark(self.cfg_draft.theme);
+        if self.applied_dark != Some(dark) {
+            theme::apply_egui_theme(ctx, dark);
+            theme::set_dwm_dark_mode(self.hwnd_raw, dark);
+            theme::set_dwm_popup_style(self.hwnd_raw, dark);
+            self.applied_dark = Some(dark);
         }
     }
 
     fn sync_selections(&mut self, devices: &[DeviceRuntime]) {
-        if self.selected_mouse_path.is_none() {
-            if let Some(m) = devices.iter().find(|d| d.info.kind == DeviceKind::Mouse) {
-                self.selected_mouse_path = Some(m.info.path_display.clone());
-            }
+        if self.selected_mouse_path.is_none()
+            || !devices
+                .iter()
+                .any(|d| d.info.kind == DeviceKind::Mouse && Some(&d.info.path_display) == self.selected_mouse_path.as_ref())
+        {
+            self.selected_mouse_path = devices
+                .iter()
+                .find(|d| d.info.kind == DeviceKind::Mouse)
+                .map(|m| m.info.path_display.clone());
         }
-        if self.selected_headset_path.is_none() {
-            if let Some(h) = devices.iter().find(|d| d.info.kind == DeviceKind::Headset) {
-                self.selected_headset_path = Some(h.info.path_display.clone());
-            }
+        if self.selected_headset_path.is_none()
+            || !devices.iter().any(|d| {
+                d.info.kind == DeviceKind::Headset
+                    && Some(&d.info.path_display) == self.selected_headset_path.as_ref()
+            })
+        {
+            self.selected_headset_path = devices
+                .iter()
+                .find(|d| d.info.kind == DeviceKind::Headset)
+                .map(|h| h.info.path_display.clone());
         }
 
         if let Some(ref mp) = self.selected_mouse_path {
@@ -174,6 +220,7 @@ impl eframe::App for OpenAtkApp {
         if self.start_minimized && !self.did_initial_hide {
             if self.initial_frame_done {
                 self.did_initial_hide = true;
+                self.window_hidden = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
                 ctx.request_repaint();
@@ -185,10 +232,34 @@ impl eframe::App for OpenAtkApp {
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tray_shared.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.window_hidden = true;
         }
 
+        let mut just_restored = false;
         if let Some(ref shared) = self.tray_shared {
+            let req_tab = shared.pending_tab.swap(TAB_REQ_NONE, Ordering::AcqRel);
+            match req_tab {
+                TAB_REQ_DEVICES => self.tab = Tab::Devices,
+                TAB_REQ_MOUSE => {
+                    self.tab = if self.cfg_draft.use_web_driver {
+                        Tab::Devices
+                    } else {
+                        Tab::Mouse
+                    };
+                }
+                TAB_REQ_HEADSET => {
+                    self.tab = if self.cfg_draft.use_web_driver {
+                        Tab::Devices
+                    } else {
+                        Tab::Headset
+                    };
+                }
+                TAB_REQ_SETTINGS => self.tab = Tab::Settings,
+                _ => {}
+            }
             if shared.pending_show.swap(false, Ordering::AcqRel) {
+                self.window_hidden = false;
+                just_restored = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -199,161 +270,360 @@ impl eframe::App for OpenAtkApp {
             }
         }
 
+        if self.window_hidden {
+            return;
+        }
+
+        self.sync_theme(ctx, just_restored);
+        let current_dark = self.applied_dark.unwrap_or(true);
+        let pal = Palette::for_dark(current_dark);
+        handle_window_resize(ctx);
+
         let snap = self.backend.snapshot.lock().unwrap().clone();
         self.sync_selections(&snap.devices);
         let lang = i18n::normalize_code(&self.cfg_draft.language);
         let s = i18n::strings(&lang);
 
-        if self.tray_shared.is_some() {
-            tray::set_language(&lang);
-        }
-
         if self.cfg_draft.use_web_driver && matches!(self.tab, Tab::Mouse | Tab::Headset) {
             self.tab = Tab::Devices;
         }
 
-        // Top navigation bar
-        egui::TopBottomPanel::top("top_nav").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("OpenATKHUB");
-                ui.separator();
-                ui.selectable_value(&mut self.tab, Tab::Devices, &s.tab_devices);
-                if !self.cfg_draft.use_web_driver {
-                    ui.selectable_value(&mut self.tab, Tab::Mouse, &s.tab_mouse);
-                    ui.selectable_value(&mut self.tab, Tab::Headset, &s.tab_headset);
-                }
-                ui.selectable_value(&mut self.tab, Tab::AutoProfile, &s.tab_auto_profile);
-                ui.selectable_value(&mut self.tab, Tab::Settings, &s.tab_settings);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(&s.btn_refresh).clicked() {
-                        self.mouse_draft_loaded_for = None;
-                        self.headset_draft_loaded_for = None;
-                        let _ = self.backend.cmd_tx.send(WorkerCommand::RefreshAll);
+        // Custom integrated window titlebar (brand on left, theme + refresh + window captions on right)
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        egui::TopBottomPanel::top("title_bar")
+            .exact_height(36.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.bg_panel)
+                    .inner_margin(egui::Margin {
+                        left: 14.0,
+                        right: 4.0,
+                        top: 2.0,
+                        bottom: 2.0,
+                    }),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    // Brand icon + title (also draggable)
+                    let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 4.5, pal.accent);
+                    ui.label(
+                        egui::RichText::new("OpenATKHUB")
+                            .size(13.5)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+
+                        // Window caption controls (Close, Maximize/Restore, Minimize)
+                        if caption_button(ui, icons::WIN_CLOSE, true, &pal).clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        let max_icon = if is_maximized {
+                            icons::WIN_RESTORE
+                        } else {
+                            icons::WIN_MAXIMIZE
+                        };
+                        if caption_button(ui, max_icon, false, &pal).clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        }
+                        if caption_button(ui, icons::WIN_MINIMIZE, false, &pal).clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+
+                        // Subtle divider between utility buttons and caption buttons
+                        ui.add_space(4.0);
+                        let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 16.0), egui::Sense::hover());
+                        ui.painter().rect_filled(sep_rect, 0.0, pal.border);
+                        ui.add_space(4.0);
+
+                        // Refresh button in titlebar
+                        if titlebar_action_button(ui, icons::REFRESH, &s.btn_refresh, &pal).clicked() {
+                            self.mouse_draft_loaded_for = None;
+                            self.headset_draft_loaded_for = None;
+                            let _ = self.backend.cmd_tx.send(WorkerCommand::RefreshAll);
+                        }
+
+                        // 1-click Theme toggle button in titlebar
+                        let (theme_icon, theme_tip) = if current_dark {
+                            (icons::MOON, &s.theme_dark)
+                        } else {
+                            (icons::SUN, &s.theme_light)
+                        };
+                        if titlebar_icon_button(ui, theme_icon, &pal)
+                            .on_hover_text(format!("{} {}", s.settings_theme, theme_tip))
+                            .clicked()
+                        {
+                            self.cfg_draft.theme = if current_dark {
+                                ThemeMode::Light
+                            } else {
+                                ThemeMode::Dark
+                            };
+                            self.sync_theme(ctx, true);
+                            let _ = self
+                                .backend
+                                .cmd_tx
+                                .send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                        }
+
+                        // Remaining middle space acts as window drag handle + double-click maximize
+                        let drag_rect = ui.available_rect_before_wrap();
+                        if drag_rect.width() > 4.0 {
+                            let drag_resp = ui.interact(
+                                drag_rect,
+                                ui.id().with("titlebar_drag"),
+                                egui::Sense::click_and_drag(),
+                            );
+                            if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            }
+                            if drag_resp.double_clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Navigation tab bar
+        egui::TopBottomPanel::top("top_nav")
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.bg_panel)
+                    .inner_margin(egui::Margin {
+                        left: 16.0,
+                        right: 16.0,
+                        top: 4.0,
+                        bottom: 10.0,
+                    })
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    nav_tab(ui, &mut self.tab, Tab::Devices, icons::DEVICES, &s.tab_devices, &pal);
+                    if !self.cfg_draft.use_web_driver {
+                        nav_tab(ui, &mut self.tab, Tab::Mouse, icons::MOUSE, &s.tab_mouse, &pal);
+                        nav_tab(ui, &mut self.tab, Tab::Headset, icons::HEADSET, &s.tab_headset, &pal);
+                    }
+                    nav_tab(ui, &mut self.tab, Tab::AutoProfile, icons::AUTO_PROFILE, &s.tab_auto_profile, &pal);
+                    nav_tab(ui, &mut self.tab, Tab::Settings, icons::SETTINGS, &s.tab_settings, &pal);
+                });
+            });
+
+        // Bottom status bar
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.bg_panel)
+                    .inner_margin(egui::Margin::symmetric(16.0, 7.0))
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let dot_color = match &snap.status {
+                        StatusEvent::NoDevicesFound => pal.text_muted,
+                        StatusEvent::ProfileSwitchFailed(_)
+                        | StatusEvent::MouseSettingsFailed(_)
+                        | StatusEvent::HeadsetSettingsFailed(_)
+                        | StatusEvent::ConfigSaveFailed(_) => pal.danger,
+                        StatusEvent::Scanning => pal.warning,
+                        _ => pal.success,
+                    };
+                    let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
+                    ui.label(
+                        egui::RichText::new(snap.status.format(&lang))
+                            .size(12.0)
+                            .color(pal.text_secondary),
+                    );
+
+                    if let Some(ref rule) = snap.active_rule_name {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            badge_chip(ui, &s.fmt1(&s.active_rule_tpl, rule), pal.accent_soft, pal.accent_text);
+                        });
                     }
                 });
             });
-        });
-
-        // Bottom status bar
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(snap.status.format(&lang));
-                if let Some(ref rule) = snap.active_rule_name {
-                    ui.separator();
-                    ui.label(s.fmt1(&s.active_rule_tpl, rule));
-                }
-            });
-        });
 
         // Main tab contents
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                Tab::Devices => self.render_devices_tab(ui, &snap.devices, &s),
-                Tab::Mouse => self.render_mouse_tab(ui, &snap.devices, &s),
-                Tab::Headset => self.render_headset_tab(ui, &snap.devices, &s),
-                Tab::AutoProfile => self.render_auto_profile_tab(ui, &snap.current_foreground, &s),
-                Tab::Settings => self.render_settings_tab(ui, &s),
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.bg_base)
+                    .inner_margin(egui::Margin::symmetric(18.0, 14.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.tab {
+                        Tab::Devices => self.render_devices_tab(ui, &snap.devices, &s, &pal),
+                        Tab::Mouse => self.render_mouse_tab(ui, &snap.devices, &s, &pal),
+                        Tab::Headset => self.render_headset_tab(ui, &snap.devices, &s, &pal),
+                        Tab::AutoProfile => self.render_auto_profile_tab(ui, &snap.current_foreground, &s, &pal),
+                        Tab::Settings => self.render_settings_tab(ui, &s, &pal),
+                    });
             });
-        });
 
-        self.render_web_driver_warning_modal(ctx, &s);
+        self.render_web_driver_warning_modal(ctx, &s, &pal);
 
-        ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(Duration::from_millis(750));
     }
 }
 
 impl OpenAtkApp {
-    fn render_devices_tab(&mut self, ui: &mut egui::Ui, devices: &[DeviceRuntime], s: &Strings) {
-        ui.heading(&s.devices_heading);
-        ui.add_space(6.0);
+    fn render_devices_tab(&mut self, ui: &mut egui::Ui, devices: &[DeviceRuntime], s: &Strings, pal: &Palette) {
+        section_header(ui, &s.devices_heading, None, pal);
+        ui.add_space(8.0);
 
         let use_web_driver = self.cfg_draft.use_web_driver;
         if use_web_driver {
             let mut open_requested = false;
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+            section_card(ui, pal, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(&s.web_driver_mode_notice);
-                    if ui.button(&s.btn_change_device_settings).clicked() {
-                        open_requested = true;
-                    }
+                    ui.label(icon_rich(icons::OPEN_EXT, 15.0).color(pal.accent_text));
+                    ui.label(egui::RichText::new(&s.web_driver_mode_notice).color(pal.text_secondary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if primary_button(ui, &s.btn_change_device_settings, pal).clicked() {
+                            open_requested = true;
+                        }
+                    });
                 });
             });
             if let Some(ref err) = self.web_driver_open_error {
-                ui.colored_label(egui::Color32::RED, s.fmt1(&s.web_driver_open_failed_tpl, err));
+                ui.add_space(4.0);
+                ui.colored_label(pal.danger, s.fmt1(&s.web_driver_open_failed_tpl, err));
             }
             if open_requested {
                 self.request_open_web_driver();
             }
-            ui.add_space(6.0);
+            ui.add_space(8.0);
         }
 
         if devices.is_empty() {
-            ui.label(&s.devices_empty);
+            section_card(ui, pal, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(18.0);
+                    ui.label(icon_rich(icons::DEVICES, 32.0).color(pal.text_muted));
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(&s.devices_empty).color(pal.text_secondary));
+                    ui.add_space(18.0);
+                });
+            });
             return;
         }
 
         let mut open_from_card = false;
-        for d in devices {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let kind_str = if d.info.kind == DeviceKind::Mouse {
-                        &s.kind_mouse
-                    } else {
-                        &s.kind_headset
-                    };
-                    ui.strong(format!("[{kind_str}] {}", d.info.name));
-                    ui.label(format!(
-                        "(VID:{:04X} PID:{:04X} UP:{:04X} U:{})",
-                        d.info.vid, d.info.pid, d.info.usage_page, d.info.usage
-                    ));
-                });
+        let mut jump_to_mouse: Option<String> = None;
+        let mut jump_to_headset: Option<String> = None;
 
-                if let Some(ref b) = d.battery {
-                    ui.horizontal(|ui| {
-                        let status = if !b.is_online {
-                            s.status_sleeping_offline.clone()
-                        } else if b.is_charging {
-                            s.fmt1(&s.battery_charging_tpl, &b.level)
-                        } else {
-                            format!("{}%", b.level)
-                        };
-                        ui.label(s.fmt1(&s.battery_label_tpl, &status));
-                        if let Some(mv) = b.voltage_mv {
-                            let volts = format!("{:.2}", mv as f32 / 1000.0);
-                            ui.label(s.fmt1(&s.voltage_label_tpl, &volts));
+        for d in devices {
+            let is_online = d.battery.as_ref().is_none_or(|b| b.is_online);
+            section_card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    device_icon_badge(ui, d.info.kind, is_online, pal);
+                    ui.add_space(6.0);
+
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let name_resp = ui.label(
+                                egui::RichText::new(&d.info.name)
+                                    .size(15.5)
+                                    .strong()
+                                    .color(pal.text_primary),
+                            );
+                            name_resp.on_hover_text(format!(
+                                "VID:{:04X}  PID:{:04X}  UP:{:04X}  U:{}",
+                                d.info.vid, d.info.pid, d.info.usage_page, d.info.usage
+                            ));
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "VID:{:04X} · PID:{:04X}",
+                                    d.info.vid, d.info.pid
+                                ))
+                                .size(11.5)
+                                .color(pal.text_muted),
+                            );
+                            if let Some(ref b) = d.battery {
+                                if let Some(mv) = b.voltage_mv {
+                                    let volts = format!("{:.2}V", mv as f32 / 1000.0);
+                                    ui.label(egui::RichText::new(format!("· {volts}")).size(11.5).color(pal.text_muted));
+                                }
+                            }
+                            if let Some(ref ms) = d.mouse_settings {
+                                ui.label(
+                                    egui::RichText::new(format!("· FW {}", ms.firmware_version))
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                );
+                            } else if let Some(ref hs) = d.headset_status {
+                                if hs.battery.is_online {
+                                    ui.label(
+                                        egui::RichText::new(format!("· FW {}", hs.headset_version))
+                                            .size(11.5)
+                                            .color(pal.text_muted),
+                                    );
+                                }
+                            }
+                        });
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(ref b) = d.battery {
+                            if b.is_online {
+                                battery_ring_widget(ui, b.level, b.is_charging, pal);
+                            } else {
+                                badge_chip(ui, &s.status_sleeping_offline, pal.bg_elevated, pal.text_muted);
+                            }
+                        } else if let Some(ref err) = d.last_error {
+                            badge_chip(ui, &s.fmt1(&s.status_query_error_tpl, err), pal.bg_elevated, pal.warning);
                         }
                     });
-                    if b.is_online {
-                        ui.add(egui::ProgressBar::new(b.level as f32 / 100.0).show_percentage());
-                    }
-                } else if let Some(ref err) = d.last_error {
-                    ui.colored_label(egui::Color32::YELLOW, s.fmt1(&s.status_query_error_tpl, err));
+                });
+
+                // Specs + quick actions row
+                if d.mouse_settings.is_some() || d.headset_status.as_ref().is_some_and(|hs| hs.battery.is_online) || use_web_driver {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
                 }
 
                 if let Some(ref ms) = d.mouse_settings {
-                    ui.horizontal(|ui| {
-                        ui.label(s.format(
-                            &s.mouse_summary_tpl,
-                            &[
-                                &(ms.profile + 1),
-                                &ms.polling_rate_hz,
-                                &(ms.current_dpi_stage + 1),
-                                &ms.dpi_stages_count,
-                                &ms.firmware_version,
-                            ],
-                        ));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(&s.quick_profile_switch);
-                        for p in 0..4u8 {
-                            if ui.selectable_label(ms.profile == p, format!("P{}", p + 1)).clicked() {
-                                let _ = self.backend.cmd_tx.send(WorkerCommand::SetMouseProfile {
-                                    path: d.info.path_display.clone(),
-                                    profile: p,
-                                });
-                                self.mouse_draft_loaded_for = None;
+                    ui.horizontal_wrapped(|ui| {
+                        let dpi_val = ms
+                            .dpi_values
+                            .get(ms.current_dpi_stage as usize)
+                            .map(|(x, _)| *x)
+                            .unwrap_or(800);
+                        badge_chip(ui, &format!("{}Hz", ms.polling_rate_hz), pal.bg_elevated, pal.text_secondary);
+                        badge_chip(
+                            ui,
+                            &format!("{dpi_val} DPI ({}/{})", ms.current_dpi_stage + 1, ms.dpi_stages_count),
+                            pal.bg_elevated,
+                            pal.text_secondary,
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !use_web_driver {
+                                if subtle_button(ui, icons::SETTINGS, &s.tab_mouse, pal).clicked() {
+                                    jump_to_mouse = Some(d.info.path_display.clone());
+                                }
                             }
-                        }
+                            for p in (0..4u8).rev() {
+                                if pill_button(ui, ms.profile == p, &format!("P{}", p + 1), pal).clicked() {
+                                    let _ = self.backend.cmd_tx.send(WorkerCommand::SetMouseProfile {
+                                        path: d.info.path_display.clone(),
+                                        profile: p,
+                                    });
+                                    self.mouse_draft_loaded_for = None;
+                                }
+                            }
+                            ui.label(egui::RichText::new(&s.quick_profile_switch).size(12.0).color(pal.text_muted));
+                        });
                     });
                 }
 
@@ -367,31 +637,57 @@ impl OpenAtkApp {
                         };
                         let s71 = if hs.surround_71 { &s.on_label } else { &s.off_label };
                         let sp = if hs.spatial_sound { &s.on_label } else { &s.off_label };
-                        ui.label(s.format(
-                            &s.headset_summary_tpl,
-                            &[&eq_name, &s71, &sp, &hs.headset_version],
-                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            badge_chip(ui, &format!("EQ: {eq_name}"), pal.bg_elevated, pal.text_secondary);
+                            badge_chip(ui, &format!("7.1: {s71}"), pal.bg_elevated, pal.text_secondary);
+                            badge_chip(ui, &format!("Spatial: {sp}"), pal.bg_elevated, pal.text_secondary);
+                            if !use_web_driver {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if subtle_button(ui, icons::SETTINGS, &s.tab_headset, pal).clicked() {
+                                        jump_to_headset = Some(d.info.path_display.clone());
+                                    }
+                                });
+                            }
+                        });
                     }
                 }
 
                 if use_web_driver {
                     ui.add_space(4.0);
-                    if ui.button(&s.btn_change_device_settings).clicked() {
+                    if subtle_button(ui, icons::OPEN_EXT, &s.btn_change_device_settings, pal).clicked() {
                         open_from_card = true;
                     }
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
+        }
+
+        if let Some(path) = jump_to_mouse {
+            self.selected_mouse_path = Some(path);
+            self.mouse_draft_loaded_for = None;
+            self.tab = Tab::Mouse;
+        } else if let Some(path) = jump_to_headset {
+            self.selected_headset_path = Some(path);
+            self.headset_draft_loaded_for = None;
+            self.tab = Tab::Headset;
         }
         if open_from_card {
             self.request_open_web_driver();
         }
     }
 
-    fn render_mouse_tab(&mut self, ui: &mut egui::Ui, devices: &[DeviceRuntime], s: &Strings) {
+    fn render_mouse_tab(&mut self, ui: &mut egui::Ui, devices: &[DeviceRuntime], s: &Strings, pal: &Palette) {
         let mice: Vec<&DeviceRuntime> = devices.iter().filter(|d| d.info.kind == DeviceKind::Mouse).collect();
         if mice.is_empty() {
-            ui.label(&s.mouse_none);
+            section_card(ui, pal, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(18.0);
+                    ui.label(icon_rich(icons::MOUSE, 30.0).color(pal.text_muted));
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(&s.mouse_none).color(pal.text_secondary));
+                    ui.add_space(18.0);
+                });
+            });
             return;
         }
 
@@ -400,123 +696,194 @@ impl OpenAtkApp {
         };
 
         if let Some(m) = mice.iter().find(|d| &d.info.path_display == path) {
-            ui.heading(s.fmt1(&s.mouse_heading_tpl, &m.info.name));
+            ui.horizontal(|ui| {
+                device_icon_badge(ui, DeviceKind::Mouse, m.battery.as_ref().is_none_or(|b| b.is_online), pal);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(s.fmt1(&s.mouse_heading_tpl, &m.info.name))
+                            .size(16.0)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                    if let Some(ref ms) = m.mouse_settings {
+                        ui.label(
+                            egui::RichText::new(format!("FW {}", ms.firmware_version))
+                                .size(11.5)
+                                .color(pal.text_muted),
+                        );
+                    }
+                });
+            });
+            ui.add_space(8.0);
         }
 
         let Some(ref mut draft) = self.mouse_draft else {
-            ui.label(&s.mouse_loading_hint);
+            section_card(ui, pal, |ui| {
+                ui.label(egui::RichText::new(&s.mouse_loading_hint).color(pal.text_secondary));
+            });
             return;
         };
 
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(&s.mouse_onboard_profile);
-            for p in 0..4u8 {
-                if ui
-                    .selectable_label(draft.profile == p, s.fmt1(&s.mouse_profile_tpl, &(p + 1)))
-                    .clicked()
-                {
-                    draft.profile = p;
-                    let _ = self.backend.cmd_tx.send(WorkerCommand::SetMouseProfile {
-                        path: path.clone(),
-                        profile: p,
-                    });
-                    self.mouse_draft_loaded_for = None;
-                }
-            }
-        });
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(&s.mouse_polling_rate);
-            for hz in [125u16, 250, 500, 1000, 2000, 4000, 8000] {
-                ui.selectable_value(&mut draft.polling_rate_hz, hz, format!("{hz}"));
-            }
-        });
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(&s.mouse_dpi_stages);
-            if ui.add(egui::Slider::new(&mut draft.dpi_stages_count, 1..=8)).changed() {
-                draft.dpi_values.resize(draft.dpi_stages_count as usize, (800, 800));
-                if draft.current_dpi_stage >= draft.dpi_stages_count {
-                    draft.current_dpi_stage = draft.dpi_stages_count - 1;
-                }
-            }
-        });
-
-        ui.label(&s.mouse_dpi_stage_hint);
-        for i in 0..(draft.dpi_stages_count as usize) {
-            if i >= draft.dpi_values.len() {
-                draft.dpi_values.push((800, 800));
-            }
+        // Card 1: Profile & Polling Rate
+        section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
-                ui.selectable_value(
-                    &mut draft.current_dpi_stage,
-                    i as u8,
-                    s.fmt1(&s.mouse_stage_tpl, &(i + 1)),
-                );
-                let (ref mut x, ref mut y) = draft.dpi_values[i];
-                let mut val = *x;
-                if ui
-                    .add(egui::DragValue::new(&mut val).speed(50).range(50..=30000).suffix(" DPI"))
-                    .changed()
-                {
-                    *x = val;
-                    *y = val;
+                ui.label(egui::RichText::new(&s.mouse_onboard_profile).strong().color(pal.text_primary));
+                ui.add_space(6.0);
+                for p in 0..4u8 {
+                    if pill_button(ui, draft.profile == p, &s.fmt1(&s.mouse_profile_tpl, &(p + 1)), pal).clicked() {
+                        draft.profile = p;
+                        let _ = self.backend.cmd_tx.send(WorkerCommand::SetMouseProfile {
+                            path: path.clone(),
+                            profile: p,
+                        });
+                        self.mouse_draft_loaded_for = None;
+                    }
                 }
             });
-        }
 
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(&s.mouse_debounce);
-            ui.add(egui::Slider::new(&mut draft.debounce_ms, 0..=20));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(&s.mouse_polling_rate).strong().color(pal.text_primary));
+                ui.add_space(6.0);
+                for hz in [125u16, 250, 500, 1000, 2000, 4000, 8000] {
+                    if pill_button(ui, draft.polling_rate_hz == hz, &format!("{hz}"), pal).clicked() {
+                        draft.polling_rate_hz = hz;
+                    }
+                }
+            });
         });
 
-        ui.horizontal(|ui| {
-            ui.label(&s.mouse_lod);
-            if draft.lod >= 7 {
-                // PAW3950Ultra 0.1mm precision (7 = 0.7mm .. 17 = 1.7mm)
-                ui.add(egui::Slider::new(&mut draft.lod, 7..=17).custom_formatter(|v, _| format!("{:.1}mm", v / 10.0)));
-            } else {
-                ui.selectable_value(&mut draft.lod, 0, &s.mouse_lod_low);
-                ui.selectable_value(&mut draft.lod, 1, &s.mouse_lod_mid);
-                ui.selectable_value(&mut draft.lod, 2, &s.mouse_lod_high);
-            }
+        ui.add_space(8.0);
+
+        // Card 2: DPI Stages
+        section_card(ui, pal, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&s.mouse_dpi_stages).strong().color(pal.text_primary));
+                if ui.add(egui::Slider::new(&mut draft.dpi_stages_count, 1..=8)).changed() {
+                    draft.dpi_values.resize(draft.dpi_stages_count as usize, (800, 800));
+                    if draft.current_dpi_stage >= draft.dpi_stages_count {
+                        draft.current_dpi_stage = draft.dpi_stages_count - 1;
+                    }
+                }
+            });
+            ui.label(egui::RichText::new(&s.mouse_dpi_stage_hint).size(12.0).color(pal.text_muted));
+            ui.add_space(4.0);
+
+            egui::Grid::new("dpi_grid")
+                .num_columns(2)
+                .spacing([18.0, 6.0])
+                .show(ui, |ui| {
+                    for i in 0..(draft.dpi_stages_count as usize) {
+                        if i >= draft.dpi_values.len() {
+                            draft.dpi_values.push((800, 800));
+                        }
+                        ui.horizontal(|ui| {
+                            if pill_button(
+                                ui,
+                                draft.current_dpi_stage == i as u8,
+                                &s.fmt1(&s.mouse_stage_tpl, &(i + 1)),
+                                pal,
+                            )
+                            .clicked()
+                            {
+                                draft.current_dpi_stage = i as u8;
+                            }
+                            let (ref mut x, ref mut y) = draft.dpi_values[i];
+                            let mut val = *x;
+                            if ui
+                                .add(egui::DragValue::new(&mut val).speed(50).range(50..=30000).suffix(" DPI"))
+                                .changed()
+                            {
+                                *x = val;
+                                *y = val;
+                            }
+                        });
+                        if i % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                });
         });
 
-        ui.horizontal(|ui| {
-            ui.label(&s.mouse_sensor_mode);
-            ui.selectable_value(&mut draft.sensor_mode, 0, &s.mouse_sensor_lp);
-            ui.selectable_value(&mut draft.sensor_mode, 1, &s.mouse_sensor_hp);
-            ui.selectable_value(&mut draft.sensor_mode, 2, &s.mouse_sensor_corded);
-        });
+        ui.add_space(8.0);
 
-        ui.horizontal(|ui| {
-            ui.label(&s.mouse_sleep_time);
-            ui.add(egui::Slider::new(&mut draft.sleep_time_sec, 10..=1800).step_by(10.0));
-        });
+        // Card 3: Sensor & Power
+        section_card(ui, pal, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&s.mouse_debounce).color(pal.text_primary));
+                ui.add(egui::Slider::new(&mut draft.debounce_ms, 0..=20));
+            });
 
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut draft.motion_sync, &s.mouse_motion_sync);
-            ui.checkbox(&mut draft.angle_snapping, &s.mouse_angle_snapping);
-            ui.checkbox(&mut draft.ripple_control, &s.mouse_ripple_control);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&s.mouse_lod).color(pal.text_primary));
+                if draft.lod >= 7 {
+                    ui.add(
+                        egui::Slider::new(&mut draft.lod, 7..=17)
+                            .custom_formatter(|v, _| format!("{:.1}mm", v / 10.0)),
+                    );
+                } else {
+                    if pill_button(ui, draft.lod == 0, &s.mouse_lod_low, pal).clicked() {
+                        draft.lod = 0;
+                    }
+                    if pill_button(ui, draft.lod == 1, &s.mouse_lod_mid, pal).clicked() {
+                        draft.lod = 1;
+                    }
+                    if pill_button(ui, draft.lod == 2, &s.mouse_lod_high, pal).clicked() {
+                        draft.lod = 2;
+                    }
+                }
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(&s.mouse_sensor_mode).color(pal.text_primary));
+                if pill_button(ui, draft.sensor_mode == 0, &s.mouse_sensor_lp, pal).clicked() {
+                    draft.sensor_mode = 0;
+                }
+                if pill_button(ui, draft.sensor_mode == 1, &s.mouse_sensor_hp, pal).clicked() {
+                    draft.sensor_mode = 1;
+                }
+                if pill_button(ui, draft.sensor_mode == 2, &s.mouse_sensor_corded, pal).clicked() {
+                    draft.sensor_mode = 2;
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&s.mouse_sleep_time).color(pal.text_primary));
+                ui.add(egui::Slider::new(&mut draft.sleep_time_sec, 10..=1800).step_by(10.0));
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut draft.motion_sync, &s.mouse_motion_sync);
+                ui.checkbox(&mut draft.angle_snapping, &s.mouse_angle_snapping);
+                ui.checkbox(&mut draft.ripple_control, &s.mouse_ripple_control);
+            });
         });
 
         ui.add_space(10.0);
-        if ui.button(&s.mouse_apply_btn).clicked() {
-            let _ = self.backend.cmd_tx.send(WorkerCommand::ApplyMouseSettings {
-                path: path.clone(),
-                settings: draft.clone(),
-            });
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            if primary_button(ui, &s.mouse_apply_btn, pal).clicked() {
+                let _ = self.backend.cmd_tx.send(WorkerCommand::ApplyMouseSettings {
+                    path: path.clone(),
+                    settings: draft.clone(),
+                });
+            }
+        });
     }
 
-    fn render_headset_tab(&mut self, ui: &mut egui::Ui, devices: &[DeviceRuntime], s: &Strings) {
+    fn render_headset_tab(&mut self, ui: &mut egui::Ui, devices: &[DeviceRuntime], s: &Strings, pal: &Palette) {
         let headsets: Vec<&DeviceRuntime> = devices.iter().filter(|d| d.info.kind == DeviceKind::Headset).collect();
         if headsets.is_empty() {
-            ui.label(&s.headset_none);
+            section_card(ui, pal, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(18.0);
+                    ui.label(icon_rich(icons::HEADSET, 30.0).color(pal.text_muted));
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(&s.headset_none).color(pal.text_secondary));
+                    ui.add_space(18.0);
+                });
+            });
             return;
         }
         let Some(ref path) = self.selected_headset_path.clone() else {
@@ -524,311 +891,430 @@ impl OpenAtkApp {
         };
         let selected_headset = headsets.iter().find(|d| &d.info.path_display == path);
         if let Some(h) = selected_headset {
-            ui.heading(s.fmt1(&s.headset_heading_tpl, &h.info.name));
-            if h.battery.as_ref().is_some_and(|b| !b.is_online) {
-                ui.add_space(4.0);
-                ui.colored_label(egui::Color32::YELLOW, &s.headset_sleeping_hint);
+            let is_online = h.battery.as_ref().is_none_or(|b| b.is_online);
+            ui.horizontal(|ui| {
+                device_icon_badge(ui, DeviceKind::Headset, is_online, pal);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(s.fmt1(&s.headset_heading_tpl, &h.info.name))
+                            .size(16.0)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                    if let Some(ref hs) = h.headset_status {
+                        if hs.battery.is_online {
+                            ui.label(
+                                egui::RichText::new(format!("FW {}", hs.headset_version))
+                                    .size(11.5)
+                                    .color(pal.text_muted),
+                            );
+                        }
+                    }
+                });
+            });
+            if !is_online {
+                ui.add_space(8.0);
+                section_card(ui, pal, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(icon_rich(icons::WARNING, 15.0).color(pal.warning));
+                        ui.label(egui::RichText::new(&s.headset_sleeping_hint).color(pal.warning));
+                    });
+                });
             }
+            ui.add_space(8.0);
         }
 
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(&s.headset_eq_mode);
-            ui.selectable_value(&mut self.headset_eq, 0, "Game 1");
-            ui.selectable_value(&mut self.headset_eq, 1, "Game 2");
-            ui.selectable_value(&mut self.headset_eq, 2, "Custom");
-        });
+        section_card(ui, pal, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&s.headset_eq_mode).strong().color(pal.text_primary));
+                ui.add_space(6.0);
+                for (val, label) in [(0u8, "Game 1"), (1, "Game 2"), (2, "Custom")] {
+                    if pill_button(ui, self.headset_eq == val, label, pal).clicked() {
+                        self.headset_eq = val;
+                    }
+                }
+            });
 
-        ui.checkbox(&mut self.headset_surround_71, &s.headset_surround_71);
-        ui.checkbox(&mut self.headset_spatial, &s.headset_spatial_sound);
-        ui.checkbox(&mut self.headset_sidetone_on, &s.headset_sidetone_on);
-        ui.horizontal(|ui| {
-            ui.label(&s.headset_sidetone_vol);
-            ui.add(egui::Slider::new(&mut self.headset_sidetone_vol, 0..=15));
-        });
-        ui.horizontal(|ui| {
-            ui.label(&s.headset_auto_off);
-            ui.add(egui::Slider::new(&mut self.headset_auto_off, 0..=60));
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.headset_surround_71, &s.headset_surround_71);
+            ui.checkbox(&mut self.headset_spatial, &s.headset_spatial_sound);
+            ui.checkbox(&mut self.headset_sidetone_on, &s.headset_sidetone_on);
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                ui.label(&s.headset_sidetone_vol);
+                ui.add(egui::Slider::new(&mut self.headset_sidetone_vol, 0..=15));
+            });
+            ui.horizontal(|ui| {
+                ui.label(&s.headset_auto_off);
+                ui.add(egui::Slider::new(&mut self.headset_auto_off, 0..=60));
+            });
         });
 
         ui.add_space(10.0);
-        if ui.button(&s.headset_apply_btn).clicked() {
-            let _ = self.backend.cmd_tx.send(WorkerCommand::ApplyHeadsetSettings {
-                path: path.clone(),
-                eq_mode: self.headset_eq,
-                surround_71: self.headset_surround_71,
-                spatial_sound: self.headset_spatial,
-                sidetone_on: self.headset_sidetone_on,
-                sidetone_volume: self.headset_sidetone_vol,
-                auto_power_off: self.headset_auto_off,
-            });
-        }
-    }
-
-    fn render_auto_profile_tab(&mut self, ui: &mut egui::Ui, current_fg: &str, s: &Strings) {
-        ui.heading(&s.auto_heading);
-        ui.add_space(4.0);
-        ui.checkbox(&mut self.cfg_draft.auto_profile_enabled, &s.auto_enable);
-
-        ui.horizontal(|ui| {
-            ui.label(&s.auto_default_mouse);
-            for p in 0..4u8 {
-                ui.selectable_value(&mut self.cfg_draft.default_mouse_profile, p, format!("P{}", p + 1));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            if primary_button(ui, &s.headset_apply_btn, pal).clicked() {
+                let _ = self.backend.cmd_tx.send(WorkerCommand::ApplyHeadsetSettings {
+                    path: path.clone(),
+                    eq_mode: self.headset_eq,
+                    surround_71: self.headset_surround_71,
+                    spatial_sound: self.headset_spatial,
+                    sidetone_on: self.headset_sidetone_on,
+                    sidetone_volume: self.headset_sidetone_vol,
+                    auto_power_off: self.headset_auto_off,
+                });
             }
         });
+    }
 
-        ui.horizontal(|ui| {
-            ui.label(&s.auto_debounce);
-            ui.add(egui::Slider::new(&mut self.cfg_draft.debounce_ms, 100..=1500));
-        });
+    fn render_auto_profile_tab(&mut self, ui: &mut egui::Ui, current_fg: &str, s: &Strings, pal: &Palette) {
+        section_header(ui, &s.auto_heading, None, pal);
+        ui.add_space(8.0);
 
-        ui.label(s.fmt1(&s.auto_current_fg_tpl, &current_fg));
-        ui.separator();
-
-        ui.strong(&s.auto_rules_heading);
-        let mut remove_idx = None;
-        for (idx, rule) in self.cfg_draft.rules.iter().enumerate() {
+        section_card(ui, pal, |ui| {
+            ui.checkbox(&mut self.cfg_draft.auto_profile_enabled, &s.auto_enable);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let mp = rule
-                    .mouse_profile
-                    .map(|p| s.fmt1(&s.auto_rule_mouse_tpl, &(p + 1)))
-                    .unwrap_or_else(|| "-".to_string());
-                let eq = rule
-                    .headset_eq
-                    .map(|e| s.fmt1(&s.auto_rule_headset_tpl, &(e + 1)))
-                    .unwrap_or_else(|| "-".to_string());
-                ui.label(format!("{} | {} → {mp} / {eq}", rule.name, rule.match_exe));
-                if ui.button(&s.btn_delete).clicked() {
-                    remove_idx = Some(idx);
-                }
-            });
-        }
-        if let Some(i) = remove_idx {
-            self.cfg_draft.rules.remove(i);
-            let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
-        }
-
-        ui.separator();
-        ui.strong(&s.auto_add_heading);
-        ui.horizontal(|ui| {
-            ui.label(&s.auto_rule_name);
-            ui.text_edit_singleline(&mut self.new_rule_name);
-        });
-        ui.horizontal(|ui| {
-            ui.label(&s.auto_rule_exe);
-            ui.text_edit_singleline(&mut self.new_rule_exe);
-            if ui.button(&s.btn_browse).clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("Executable", &["exe"]).pick_file() {
-                    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-                        self.apply_selected_exe(fname);
-                    }
-                }
-            }
-            let picker_label = if self.show_window_picker {
-                &s.btn_window_picker_close
-            } else {
-                &s.btn_window_picker_open
-            };
-            if ui.button(picker_label).clicked() {
-                self.show_window_picker = !self.show_window_picker;
-                if self.show_window_picker {
-                    self.active_windows = monitor::list_active_windows();
-                    self.window_picker_filter.clear();
-                }
-            }
-        });
-        if self.show_window_picker {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(&s.window_picker_title);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(&s.btn_close).clicked() {
-                            self.show_window_picker = false;
-                        }
-                        if ui.button(&s.btn_refresh_list).clicked() {
-                            self.active_windows = monitor::list_active_windows();
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    ui.label(&s.label_search);
-                    ui.text_edit_singleline(&mut self.window_picker_filter);
-                });
-                ui.add_space(4.0);
-
-                let filter = self.window_picker_filter.trim().to_ascii_lowercase();
-                let mut selected_exe: Option<String> = None;
-
-                egui::ScrollArea::vertical()
-                    .id_salt("active_window_picker_scroll")
-                    .max_height(150.0)
-                    .show(ui, |ui| {
-                        let mut shown = 0usize;
-                        for win in &self.active_windows {
-                            if !filter.is_empty()
-                                && !win.title.to_ascii_lowercase().contains(&filter)
-                                && !win.exe_name.to_ascii_lowercase().contains(&filter)
-                            {
-                                continue;
-                            }
-                            shown += 1;
-                            let display_title = truncate_chars(&win.title, 48);
-                            let label = format!("{display_title} ({})", win.exe_name);
-                            let is_selected = self.new_rule_exe.eq_ignore_ascii_case(&win.exe_name);
-                            let resp = ui
-                                .selectable_label(is_selected, label)
-                                .on_hover_text(&win.exe_path);
-                            if resp.clicked() {
-                                selected_exe = Some(win.exe_name.clone());
-                            }
-                        }
-                        if shown == 0 {
-                            ui.label(&s.window_picker_empty);
-                        }
-                    });
-
-                if let Some(exe) = selected_exe {
-                    self.apply_selected_exe(&exe);
-                    self.show_window_picker = false;
-                }
-            });
-        }
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.new_rule_use_mouse, &s.auto_use_mouse);
-            if self.new_rule_use_mouse {
+                ui.label(&s.auto_default_mouse);
                 for p in 0..4u8 {
-                    ui.selectable_value(&mut self.new_rule_mouse_profile, p, format!("P{}", p + 1));
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.new_rule_use_headset, &s.auto_use_headset);
-            if self.new_rule_use_headset {
-                ui.selectable_value(&mut self.new_rule_headset_eq, 0, "Game 1");
-                ui.selectable_value(&mut self.new_rule_headset_eq, 1, "Game 2");
-                ui.selectable_value(&mut self.new_rule_headset_eq, 2, "Custom");
-            }
-        });
-
-        ui.horizontal(|ui| {
-            if ui.button(&s.btn_add_rule).clicked() && !self.new_rule_exe.trim().is_empty() {
-                let name = if self.new_rule_name.trim().is_empty() {
-                    self.new_rule_exe.trim().to_string()
-                } else {
-                    self.new_rule_name.trim().to_string()
-                };
-                self.cfg_draft.rules.push(ProfileRule {
-                    name,
-                    match_exe: self.new_rule_exe.trim().to_string(),
-                    mouse_profile: if self.new_rule_use_mouse {
-                        Some(self.new_rule_mouse_profile)
-                    } else {
-                        None
-                    },
-                    headset_eq: if self.new_rule_use_headset {
-                        Some(self.new_rule_headset_eq)
-                    } else {
-                        None
-                    },
-                });
-                self.new_rule_name.clear();
-                self.new_rule_exe.clear();
-                self.last_auto_rule_name = None;
-                self.show_window_picker = false;
-                let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
-            }
-            if ui.button(&s.btn_save_config).clicked() {
-                let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
-            }
-        });
-    }
-
-    fn render_settings_tab(&mut self, ui: &mut egui::Ui, s: &Strings) {
-        ui.heading(&s.settings_heading);
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            ui.label(&s.settings_language);
-            let prev_lang = self.cfg_draft.language.clone();
-            let current_name = i18n::locale_name(&self.cfg_draft.language);
-            let locales = i18n::available_locales();
-            egui::ComboBox::from_id_salt("app_language_combo")
-                .selected_text(current_name)
-                .show_ui(ui, |ui| {
-                    for loc in &locales {
-                        ui.selectable_value(&mut self.cfg_draft.language, loc.code.clone(), &loc.name);
+                    if pill_button(ui, self.cfg_draft.default_mouse_profile == p, &format!("P{}", p + 1), pal).clicked() {
+                        self.cfg_draft.default_mouse_profile = p;
                     }
-                });
-            if ui.button(&s.settings_reload_languages).clicked() {
-                i18n::reload_locales();
-                if self.tray_shared.is_some() {
-                    tray::refresh_labels(&self.cfg_draft.language);
-                }
-            }
-            if self.cfg_draft.language != prev_lang {
-                let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
-            }
-        });
-        if let Some(dir) = i18n::user_locales_dir() {
-            ui.small(format!("JSON locales: {}", dir.display()));
-        }
-
-        ui.separator();
-        ui.checkbox(&mut self.cfg_draft.battery_alert.enabled, &s.settings_battery_enable);
-        ui.horizontal(|ui| {
-            ui.label(&s.settings_battery_threshold);
-            ui.add(egui::Slider::new(&mut self.cfg_draft.battery_alert.threshold, 5..=50));
-        });
-        ui.horizontal(|ui| {
-            ui.label(&s.settings_battery_span);
-            ui.add(egui::Slider::new(&mut self.cfg_draft.battery_alert.level_span, 1..=20));
-        });
-        ui.horizontal(|ui| {
-            ui.label(&s.settings_poll_interval);
-            ui.add(egui::Slider::new(&mut self.cfg_draft.battery_alert.poll_interval_secs, 15..=600));
-        });
-
-        ui.separator();
-        if ui
-            .checkbox(&mut self.cfg_draft.use_web_driver, &s.settings_use_web_driver)
-            .changed()
-        {
-            if self.cfg_draft.use_web_driver && matches!(self.tab, Tab::Mouse | Tab::Headset) {
-                self.tab = Tab::Devices;
-            }
-            let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
-        }
-        if self.cfg_draft.use_web_driver {
-            ui.indent("web_driver_sub_opts", |ui| {
-                if ui
-                    .checkbox(
-                        &mut self.cfg_draft.suppress_web_driver_warning,
-                        &s.settings_suppress_web_warning,
-                    )
-                    .changed()
-                {
-                    let _ = self
-                        .backend
-                        .cmd_tx
-                        .send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
                 }
             });
-        }
-
-        ui.separator();
-        if ui
-            .checkbox(&mut self.autostart_enabled, &s.settings_autostart)
-            .changed()
-        {
-            if autostart::set_enabled(self.autostart_enabled).is_err() {
-                self.autostart_enabled = autostart::is_enabled();
-            }
-        }
+            ui.horizontal(|ui| {
+                ui.label(&s.auto_debounce);
+                ui.add(egui::Slider::new(&mut self.cfg_draft.debounce_ms, 100..=1500));
+            });
+            ui.label(
+                egui::RichText::new(s.fmt1(&s.auto_current_fg_tpl, &current_fg))
+                    .size(12.0)
+                    .color(pal.text_muted),
+            );
+        });
 
         ui.add_space(8.0);
-        if ui.button(&s.btn_save_config).clicked() {
-            let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
-        }
+
+        // Configured rules card
+        section_card(ui, pal, |ui| {
+            ui.label(egui::RichText::new(&s.auto_rules_heading).strong().color(pal.text_primary));
+            ui.add_space(4.0);
+            if self.cfg_draft.rules.is_empty() {
+                ui.label(egui::RichText::new("-").color(pal.text_muted));
+            }
+            let mut remove_idx = None;
+            for (idx, rule) in self.cfg_draft.rules.iter().enumerate() {
+                egui::Frame::none()
+                    .fill(pal.bg_elevated)
+                    .rounding(7.0)
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&rule.name).strong().color(pal.text_primary));
+                            ui.label(egui::RichText::new(&rule.match_exe).size(12.0).color(pal.text_muted));
+                            if let Some(p) = rule.mouse_profile {
+                                badge_chip(ui, &s.fmt1(&s.auto_rule_mouse_tpl, &(p + 1)), pal.accent_soft, pal.accent_text);
+                            }
+                            if let Some(e) = rule.headset_eq {
+                                badge_chip(ui, &s.fmt1(&s.auto_rule_headset_tpl, &(e + 1)), pal.bg_card, pal.text_secondary);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(egui::Button::new(icon_rich(icons::DELETE, 13.0).color(pal.danger)).min_size(egui::vec2(26.0, 24.0)))
+                                    .on_hover_text(&s.btn_delete)
+                                    .clicked()
+                                {
+                                    remove_idx = Some(idx);
+                                }
+                            });
+                        });
+                    });
+            }
+            if let Some(i) = remove_idx {
+                self.cfg_draft.rules.remove(i);
+                let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // Add rule card
+        section_card(ui, pal, |ui| {
+            ui.label(egui::RichText::new(&s.auto_add_heading).strong().color(pal.text_primary));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(&s.auto_rule_name);
+                ui.text_edit_singleline(&mut self.new_rule_name);
+            });
+            ui.horizontal(|ui| {
+                ui.label(&s.auto_rule_exe);
+                ui.text_edit_singleline(&mut self.new_rule_exe);
+                if subtle_button(ui, icons::FOLDER, &s.btn_browse, pal).clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Executable", &["exe"]).pick_file() {
+                        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+                            self.apply_selected_exe(fname);
+                        }
+                    }
+                }
+                let picker_label = if self.show_window_picker {
+                    &s.btn_window_picker_close
+                } else {
+                    &s.btn_window_picker_open
+                };
+                if subtle_button(ui, icons::WINDOW, picker_label, pal).clicked() {
+                    self.show_window_picker = !self.show_window_picker;
+                    if self.show_window_picker {
+                        self.active_windows = monitor::list_active_windows();
+                        self.window_picker_filter.clear();
+                    }
+                }
+            });
+
+            if self.show_window_picker {
+                ui.add_space(4.0);
+                egui::Frame::none()
+                    .fill(pal.bg_elevated)
+                    .rounding(8.0)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
+                    .inner_margin(egui::Margin::same(10.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(&s.window_picker_title);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if subtle_button(ui, icons::CLOSE, &s.btn_close, pal).clicked() {
+                                    self.show_window_picker = false;
+                                }
+                                if subtle_button(ui, icons::REFRESH, &s.btn_refresh_list, pal).clicked() {
+                                    self.active_windows = monitor::list_active_windows();
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(icon_rich(icons::SEARCH, 13.0).color(pal.text_muted));
+                            ui.label(&s.label_search);
+                            ui.text_edit_singleline(&mut self.window_picker_filter);
+                        });
+                        ui.add_space(4.0);
+
+                        let filter = self.window_picker_filter.trim().to_ascii_lowercase();
+                        let mut selected_exe: Option<String> = None;
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("active_window_picker_scroll")
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                let mut shown = 0usize;
+                                for win in &self.active_windows {
+                                    if !filter.is_empty()
+                                        && !win.title.to_ascii_lowercase().contains(&filter)
+                                        && !win.exe_name.to_ascii_lowercase().contains(&filter)
+                                    {
+                                        continue;
+                                    }
+                                    shown += 1;
+                                    let display_title = truncate_chars(&win.title, 48);
+                                    let label = format!("{display_title} ({})", win.exe_name);
+                                    let is_selected = self.new_rule_exe.eq_ignore_ascii_case(&win.exe_name);
+                                    let resp = ui
+                                        .selectable_label(is_selected, label)
+                                        .on_hover_text(&win.exe_path);
+                                    if resp.clicked() {
+                                        selected_exe = Some(win.exe_name.clone());
+                                    }
+                                }
+                                if shown == 0 {
+                                    ui.label(&s.window_picker_empty);
+                                }
+                            });
+
+                        if let Some(exe) = selected_exe {
+                            self.apply_selected_exe(&exe);
+                            self.show_window_picker = false;
+                        }
+                    });
+            }
+
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.new_rule_use_mouse, &s.auto_use_mouse);
+                if self.new_rule_use_mouse {
+                    for p in 0..4u8 {
+                        if pill_button(ui, self.new_rule_mouse_profile == p, &format!("P{}", p + 1), pal).clicked() {
+                            self.new_rule_mouse_profile = p;
+                        }
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.new_rule_use_headset, &s.auto_use_headset);
+                if self.new_rule_use_headset {
+                    for (eq, lbl) in [(0u8, "Game 1"), (1, "Game 2"), (2, "Custom")] {
+                        if pill_button(ui, self.new_rule_headset_eq == eq, lbl, pal).clicked() {
+                            self.new_rule_headset_eq = eq;
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if icon_label_button(ui, icons::ADD, &s.btn_add_rule, pal).clicked()
+                    && !self.new_rule_exe.trim().is_empty()
+                {
+                    let name = if self.new_rule_name.trim().is_empty() {
+                        self.new_rule_exe.trim().to_string()
+                    } else {
+                        self.new_rule_name.trim().to_string()
+                    };
+                    self.cfg_draft.rules.push(ProfileRule {
+                        name,
+                        match_exe: self.new_rule_exe.trim().to_string(),
+                        mouse_profile: if self.new_rule_use_mouse {
+                            Some(self.new_rule_mouse_profile)
+                        } else {
+                            None
+                        },
+                        headset_eq: if self.new_rule_use_headset {
+                            Some(self.new_rule_headset_eq)
+                        } else {
+                            None
+                        },
+                    });
+                    self.new_rule_name.clear();
+                    self.new_rule_exe.clear();
+                    self.last_auto_rule_name = None;
+                    self.show_window_picker = false;
+                    let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, &s.btn_save_config, pal).clicked() {
+                        let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                    }
+                });
+            });
+        });
+    }
+
+    fn render_settings_tab(&mut self, ui: &mut egui::Ui, s: &Strings, pal: &Palette) {
+        section_header(ui, &s.settings_heading, None, pal);
+        ui.add_space(8.0);
+
+        // Card 1: Appearance & Language
+        section_card(ui, pal, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&s.settings_theme).strong().color(pal.text_primary));
+                ui.add_space(6.0);
+                let prev_theme = self.cfg_draft.theme;
+                for (mode, icon, label) in [
+                    (ThemeMode::Auto, icons::AUTO_THEME, &s.theme_auto),
+                    (ThemeMode::Light, icons::SUN, &s.theme_light),
+                    (ThemeMode::Dark, icons::MOON, &s.theme_dark),
+                ] {
+                    if pill_icon_button(ui, self.cfg_draft.theme == mode, icon, label, pal).clicked() {
+                        self.cfg_draft.theme = mode;
+                    }
+                }
+                if self.cfg_draft.theme != prev_theme {
+                    self.sync_theme(ui.ctx(), true);
+                    let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(&s.settings_language);
+                let prev_lang = self.cfg_draft.language.clone();
+                let current_name = i18n::locale_name(&self.cfg_draft.language);
+                let locales = i18n::available_locales();
+                egui::ComboBox::from_id_salt("app_language_combo")
+                    .selected_text(current_name)
+                    .show_ui(ui, |ui| {
+                        for loc in &locales {
+                            ui.selectable_value(&mut self.cfg_draft.language, loc.code.clone(), &loc.name);
+                        }
+                    });
+                if subtle_button(ui, icons::REFRESH, &s.settings_reload_languages, pal).clicked() {
+                    i18n::reload_locales();
+                }
+                if self.cfg_draft.language != prev_lang {
+                    let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                }
+            });
+            if let Some(dir) = i18n::user_locales_dir() {
+                ui.label(
+                    egui::RichText::new(format!("JSON locales: {}", dir.display()))
+                        .size(11.5)
+                        .color(pal.text_muted),
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // Card 2: Battery Alerts
+        section_card(ui, pal, |ui| {
+            ui.checkbox(&mut self.cfg_draft.battery_alert.enabled, &s.settings_battery_enable);
+            ui.horizontal(|ui| {
+                ui.label(&s.settings_battery_threshold);
+                ui.add(egui::Slider::new(&mut self.cfg_draft.battery_alert.threshold, 5..=50));
+            });
+            ui.horizontal(|ui| {
+                ui.label(&s.settings_battery_span);
+                ui.add(egui::Slider::new(&mut self.cfg_draft.battery_alert.level_span, 1..=20));
+            });
+            ui.horizontal(|ui| {
+                ui.label(&s.settings_poll_interval);
+                ui.add(egui::Slider::new(&mut self.cfg_draft.battery_alert.poll_interval_secs, 15..=600));
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // Card 3: System & Web Driver
+        section_card(ui, pal, |ui| {
+            if ui
+                .checkbox(&mut self.cfg_draft.use_web_driver, &s.settings_use_web_driver)
+                .changed()
+            {
+                if self.cfg_draft.use_web_driver && matches!(self.tab, Tab::Mouse | Tab::Headset) {
+                    self.tab = Tab::Devices;
+                }
+                let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+            }
+            if self.cfg_draft.use_web_driver {
+                ui.indent("web_driver_sub_opts", |ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.cfg_draft.suppress_web_driver_warning,
+                            &s.settings_suppress_web_warning,
+                        )
+                        .changed()
+                    {
+                        let _ = self
+                            .backend
+                            .cmd_tx
+                            .send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                    }
+                });
+            }
+
+            ui.separator();
+            if ui
+                .checkbox(&mut self.autostart_enabled, &s.settings_autostart)
+                .changed()
+            {
+                if autostart::set_enabled(self.autostart_enabled).is_err() {
+                    self.autostart_enabled = autostart::is_enabled();
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            if primary_button(ui, &s.btn_save_config, pal).clicked() {
+                let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+            }
+        });
     }
 
     fn apply_selected_exe(&mut self, exe_name: &str) {
@@ -863,7 +1349,7 @@ impl OpenAtkApp {
         }
     }
 
-    fn render_web_driver_warning_modal(&mut self, ctx: &egui::Context, s: &Strings) {
+    fn render_web_driver_warning_modal(&mut self, ctx: &egui::Context, s: &Strings, pal: &Palette) {
         if !self.show_web_driver_warning {
             return;
         }
@@ -898,7 +1384,7 @@ impl OpenAtkApp {
                 ui.checkbox(&mut self.web_driver_dont_warn_draft, &s.web_driver_dont_warn_again);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button(&s.btn_open_url).clicked() {
+                    if primary_button(ui, &s.btn_open_url, pal).clicked() {
                         should_open = true;
                     }
                     if ui.button(&s.btn_cancel).clicked() {
@@ -920,6 +1406,407 @@ impl OpenAtkApp {
         } else if should_close {
             self.show_web_driver_warning = false;
         }
+    }
+}
+
+fn icon_rich(glyph: &str, size: f32) -> egui::RichText {
+    egui::RichText::new(glyph)
+        .family(egui::FontFamily::Name("icons".into()))
+        .size(size)
+}
+
+fn caption_button(ui: &mut egui::Ui, icon: &str, is_close: bool, pal: &Palette) -> egui::Response {
+    let size = egui::vec2(38.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let bg = if hovered && is_close {
+            egui::Color32::from_rgb(0xE8, 0x11, 0x23)
+        } else if hovered {
+            pal.bg_elevated
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let fg = if hovered && is_close {
+            egui::Color32::WHITE
+        } else if hovered {
+            pal.text_primary
+        } else {
+            pal.text_secondary
+        };
+        ui.painter().rect_filled(rect, 6.0, bg);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            icon,
+            egui::FontId::new(10.5, egui::FontFamily::Name("icons".into())),
+            fg,
+        );
+    }
+    resp
+}
+
+fn titlebar_icon_button(ui: &mut egui::Ui, icon: &str, pal: &Palette) -> egui::Response {
+    let size = egui::vec2(28.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let bg = if hovered {
+            if pal.is_dark {
+                egui::Color32::from_rgb(0x2F, 0x35, 0x42)
+            } else {
+                egui::Color32::from_rgb(0xE4, 0xE7, 0xEE)
+            }
+        } else {
+            pal.bg_elevated
+        };
+        let stroke = if hovered { pal.accent } else { pal.border };
+        let fg = if hovered { pal.text_primary } else { pal.text_secondary };
+        ui.painter().rect(rect, 6.0, bg, egui::Stroke::new(1.0_f32, stroke));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            icon,
+            egui::FontId::new(13.0, egui::FontFamily::Name("icons".into())),
+            fg,
+        );
+    }
+    resp
+}
+
+fn titlebar_action_button(ui: &mut egui::Ui, icon: &str, label: &str, pal: &Palette) -> egui::Response {
+    let icon_font = egui::FontId::new(12.5, egui::FontFamily::Name("icons".into()));
+    let text_font = egui::FontId::proportional(12.0);
+    let icon_galley = ui.painter().layout_no_wrap(icon.to_string(), icon_font, pal.text_secondary);
+    let text_galley = ui.painter().layout_no_wrap(label.to_string(), text_font, pal.text_primary);
+
+    let pad_x = 9.0_f32;
+    let gap = 5.0_f32;
+    let width = pad_x + icon_galley.size().x + gap + text_galley.size().x + pad_x;
+    let size = egui::vec2(width, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let bg = if hovered {
+            if pal.is_dark {
+                egui::Color32::from_rgb(0x2F, 0x35, 0x42)
+            } else {
+                egui::Color32::from_rgb(0xE4, 0xE7, 0xEE)
+            }
+        } else {
+            pal.bg_elevated
+        };
+        let stroke = if hovered { pal.accent } else { pal.border };
+        ui.painter().rect(rect, 6.0, bg, egui::Stroke::new(1.0_f32, stroke));
+
+        let icon_pos = egui::pos2(
+            rect.left() + pad_x,
+            rect.center().y - icon_galley.size().y * 0.5,
+        );
+        let text_pos = egui::pos2(
+            icon_pos.x + icon_galley.size().x + gap,
+            rect.center().y - text_galley.size().y * 0.5,
+        );
+        ui.painter().galley(
+            icon_pos,
+            icon_galley,
+            if hovered { pal.text_primary } else { pal.text_secondary },
+        );
+        ui.painter().galley(text_pos, text_galley, pal.text_primary);
+    }
+    resp
+}
+
+fn handle_window_resize(ctx: &egui::Context) {
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if maximized {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let margin = 5.0_f32;
+    let left = pos.x - screen.left() <= margin;
+    let right = screen.right() - pos.x <= margin;
+    let top = pos.y - screen.top() <= margin;
+    let bottom = screen.bottom() - pos.y <= margin;
+
+    let dir = match (left, right, top, bottom) {
+        (true, _, true, _) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+        (_, true, true, _) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+        (true, _, _, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+        (_, true, _, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+        (true, _, _, _) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+        (_, true, _, _) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+        (_, _, true, _) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+        (_, _, _, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+        _ => None,
+    };
+
+    if let Some((resize_dir, cursor)) = dir {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+        }
+    }
+}
+
+fn section_header(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>, pal: &Palette) {
+    ui.label(egui::RichText::new(title).size(18.0).strong().color(pal.text_primary));
+    if let Some(sub) = subtitle {
+        ui.label(egui::RichText::new(sub).size(12.5).color(pal.text_secondary));
+    }
+}
+
+fn section_card(ui: &mut egui::Ui, pal: &Palette, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::none()
+        .fill(pal.bg_card)
+        .rounding(10.0)
+        .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
+        .inner_margin(egui::Margin::same(14.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn nav_tab(ui: &mut egui::Ui, current: &mut Tab, target: Tab, icon: &str, label: &str, pal: &Palette) {
+    let selected = *current == target;
+    let mut job = egui::text::LayoutJob::default();
+    let fg = if selected { pal.accent_text } else { pal.text_secondary };
+    job.append(
+        icon,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::new(13.5, egui::FontFamily::Name("icons".into())),
+            color: fg,
+            ..Default::default()
+        },
+    );
+    job.append(
+        &format!("  {label}"),
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(13.0),
+            color: fg,
+            ..Default::default()
+        },
+    );
+
+    let fill = if selected { pal.accent_soft } else { egui::Color32::TRANSPARENT };
+    let stroke = if selected {
+        egui::Stroke::new(1.0_f32, pal.accent)
+    } else {
+        egui::Stroke::NONE
+    };
+    let btn = egui::Button::new(job)
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(7.0)
+        .min_size(egui::vec2(0.0, 28.0));
+    if ui.add(btn).clicked() {
+        *current = target;
+    }
+}
+
+fn pill_button(ui: &mut egui::Ui, selected: bool, label: &str, pal: &Palette) -> egui::Response {
+    let fill = if selected { pal.accent_soft } else { pal.bg_elevated };
+    let stroke = if selected {
+        egui::Stroke::new(1.0_f32, pal.accent)
+    } else {
+        egui::Stroke::new(1.0_f32, pal.border)
+    };
+    let fg = if selected { pal.accent_text } else { pal.text_primary };
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(12.5).color(fg))
+            .fill(fill)
+            .stroke(stroke)
+            .rounding(7.0),
+    )
+}
+
+fn pill_icon_button(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str, pal: &Palette) -> egui::Response {
+    let fill = if selected { pal.accent_soft } else { pal.bg_elevated };
+    let stroke = if selected {
+        egui::Stroke::new(1.0_f32, pal.accent)
+    } else {
+        egui::Stroke::new(1.0_f32, pal.border)
+    };
+    let fg = if selected { pal.accent_text } else { pal.text_primary };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        icon,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::new(12.5, egui::FontFamily::Name("icons".into())),
+            color: fg,
+            ..Default::default()
+        },
+    );
+    job.append(
+        &format!("  {label}"),
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(12.5),
+            color: fg,
+            ..Default::default()
+        },
+    );
+    ui.add(egui::Button::new(job).fill(fill).stroke(stroke).rounding(7.0))
+}
+
+fn primary_button(ui: &mut egui::Ui, label: &str, pal: &Palette) -> egui::Response {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        icons::CHECK,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::new(13.0, egui::FontFamily::Name("icons".into())),
+            color: egui::Color32::WHITE,
+            ..Default::default()
+        },
+    );
+    job.append(
+        &format!("  {label}"),
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(13.0),
+            color: egui::Color32::WHITE,
+            ..Default::default()
+        },
+    );
+    ui.add(
+        egui::Button::new(job)
+            .fill(pal.accent)
+            .stroke(egui::Stroke::NONE)
+            .rounding(8.0)
+            .min_size(egui::vec2(0.0, 32.0)),
+    )
+}
+
+fn subtle_button(ui: &mut egui::Ui, icon: &str, label: &str, pal: &Palette) -> egui::Response {
+    icon_label_button(ui, icon, label, pal)
+}
+
+fn icon_label_button(ui: &mut egui::Ui, icon: &str, label: &str, pal: &Palette) -> egui::Response {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        icon,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::new(12.5, egui::FontFamily::Name("icons".into())),
+            color: pal.text_secondary,
+            ..Default::default()
+        },
+    );
+    job.append(
+        &format!("  {label}"),
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(12.5),
+            color: pal.text_primary,
+            ..Default::default()
+        },
+    );
+    ui.add(
+        egui::Button::new(job)
+            .fill(pal.bg_elevated)
+            .stroke(egui::Stroke::new(1.0_f32, pal.border))
+            .rounding(7.0),
+    )
+}
+
+fn badge_chip(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui::Color32) {
+    egui::Frame::none()
+        .fill(bg)
+        .rounding(6.0)
+        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(11.5).color(fg));
+        });
+}
+
+fn device_icon_badge(ui: &mut egui::Ui, kind: DeviceKind, is_online: bool, pal: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        10.0,
+        pal.bg_elevated,
+        egui::Stroke::new(1.0_f32, pal.border_subtle),
+    );
+    let glyph = match kind {
+        DeviceKind::Mouse => icons::MOUSE,
+        DeviceKind::Headset => icons::HEADSET,
+    };
+    let fg = if is_online { pal.text_primary } else { pal.text_muted };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::new(20.0, egui::FontFamily::Name("icons".into())),
+        fg,
+    );
+}
+
+fn battery_ring_widget(ui: &mut egui::Ui, level: u8, is_charging: bool, pal: &Palette) {
+    let size = 44.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    let radius = 18.0;
+    let stroke_w = 3.2_f32;
+
+    let track_col = if pal.is_dark {
+        egui::Color32::from_rgb(0x35, 0x3A, 0x46)
+    } else {
+        egui::Color32::from_rgb(0xDC, 0xE0, 0xE8)
+    };
+    painter.circle_stroke(center, radius, egui::Stroke::new(stroke_w, track_col));
+
+    let ring_col = if level <= 20 && !is_charging {
+        pal.danger
+    } else {
+        pal.accent
+    };
+    let frac = (level as f32 / 100.0).clamp(0.0, 1.0);
+    if frac > 0.0 {
+        let steps = ((frac * 48.0).ceil() as usize).max(2);
+        let start = -std::f32::consts::FRAC_PI_2;
+        let sweep = frac * std::f32::consts::TAU;
+        let pts: Vec<egui::Pos2> = (0..=steps)
+            .map(|i| {
+                let a = start + sweep * (i as f32 / steps as f32);
+                egui::pos2(center.x + radius * a.cos(), center.y + radius * a.sin())
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, egui::Stroke::new(stroke_w, ring_col)));
+    }
+
+    if is_charging {
+        painter.text(
+            center + egui::vec2(0.0, -4.5),
+            egui::Align2::CENTER_CENTER,
+            format!("{level}%"),
+            egui::FontId::proportional(10.0),
+            pal.text_primary,
+        );
+        painter.text(
+            center + egui::vec2(0.0, 7.5),
+            egui::Align2::CENTER_CENTER,
+            icons::LIGHTNING,
+            egui::FontId::new(9.5, egui::FontFamily::Name("icons".into())),
+            pal.accent,
+        );
+    } else {
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            format!("{level}%"),
+            egui::FontId::proportional(11.0),
+            pal.text_primary,
+        );
     }
 }
 
@@ -953,14 +1840,14 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn install_korean_font(ctx: &egui::Context) {
-    let candidates = [
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+
+    for path in [
         r"C:\Windows\Fonts\malgun.ttf",
         r"C:\Windows\Fonts\gulim.ttc",
-    ];
-    for path in candidates {
+    ] {
         if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
             fonts
                 .font_data
                 .insert("korean".to_owned(), egui::FontData::from_owned(bytes));
@@ -974,10 +1861,33 @@ fn install_korean_font(ctx: &egui::Context) {
                 .entry(egui::FontFamily::Monospace)
                 .or_default()
                 .insert(0, "korean".to_owned());
-            ctx.set_fonts(fonts);
-            return;
+            break;
         }
     }
+
+    for path in [
+        r"C:\Windows\Fonts\SegoeIcons.ttf",
+        r"C:\Windows\Fonts\segmdl2.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("win_icons".to_owned(), egui::FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(egui::FontFamily::Name("icons".into()))
+                .or_default()
+                .push("win_icons".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push("win_icons".to_owned());
+            break;
+        }
+    }
+
+    ctx.set_fonts(fonts);
 }
 
 #[cfg(test)]
