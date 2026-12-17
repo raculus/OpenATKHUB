@@ -117,6 +117,18 @@ pub struct Strings {
     pub settings_autostart: String,
     pub settings_language: String,
     pub settings_reload_languages: String,
+    pub settings_use_web_driver: String,
+    pub settings_suppress_web_warning: String,
+
+    // Web Driver minimal mode & warning modal
+    pub web_driver_mode_notice: String,
+    pub btn_change_device_settings: String,
+    pub web_driver_modal_title: String,
+    pub web_driver_modal_body_tpl: String,
+    pub web_driver_dont_warn_again: String,
+    pub btn_open_url: String,
+    pub btn_cancel: String,
+    pub web_driver_open_failed_tpl: String,
 
     // Tray
     pub tray_open: String,

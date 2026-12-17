@@ -36,6 +36,8 @@ impl Default for BatteryAlertConfig {
     }
 }
 
+pub const WEB_DRIVER_URL: &str = "https://hub.atk.pro/";
+
 fn default_language() -> String {
     DEFAULT_LANGUAGE_CODE.to_string()
 }
@@ -44,6 +46,10 @@ fn default_language() -> String {
 pub struct AppConfig {
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default)]
+    pub use_web_driver: bool,
+    #[serde(default)]
+    pub suppress_web_driver_warning: bool,
     pub auto_profile_enabled: bool,
     /// Default mouse profile (0..=3) restored when no rule matches.
     pub default_mouse_profile: u8,
@@ -59,6 +65,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             language: default_language(),
+            use_web_driver: false,
+            suppress_web_driver_warning: false,
             auto_profile_enabled: true,
             default_mouse_profile: 0,
             default_headset_eq: None,
@@ -143,6 +151,19 @@ poll_interval_secs = 60
 "#;
         let cfg: AppConfig = toml::from_str(legacy_toml).unwrap();
         assert_eq!(cfg.language, "ko");
+        assert!(!cfg.use_web_driver);
+        assert!(!cfg.suppress_web_driver_warning);
+    }
+
+    #[test]
+    fn test_config_roundtrip_web_driver_flags() {
+        let mut cfg = AppConfig::default();
+        cfg.use_web_driver = true;
+        cfg.suppress_web_driver_warning = true;
+        let toml_str = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: AppConfig = toml::from_str(&toml_str).unwrap();
+        assert!(parsed.use_web_driver);
+        assert!(parsed.suppress_web_driver_warning);
     }
 
     #[test]

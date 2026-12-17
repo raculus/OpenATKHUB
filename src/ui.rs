@@ -1,5 +1,5 @@
 use crate::autostart;
-use crate::config::{AppConfig, ProfileRule};
+use crate::config::{AppConfig, ProfileRule, WEB_DRIVER_URL};
 use crate::i18n::{self, Strings};
 use crate::monitor::{self, ActiveWindowInfo};
 use crate::protocol::compx::MouseSettings;
@@ -12,6 +12,9 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -53,6 +56,9 @@ pub struct OpenAtkApp {
     initial_frame_done: bool,
     did_initial_hide: bool,
     quitting: bool,
+    show_web_driver_warning: bool,
+    web_driver_dont_warn_draft: bool,
+    web_driver_open_error: Option<String>,
 }
 
 impl OpenAtkApp {
@@ -109,6 +115,9 @@ impl OpenAtkApp {
             initial_frame_done: false,
             did_initial_hide: false,
             quitting: false,
+            show_web_driver_warning: false,
+            web_driver_dont_warn_draft: false,
+            web_driver_open_error: None,
         }
     }
 
@@ -199,14 +208,20 @@ impl eframe::App for OpenAtkApp {
             tray::set_language(&lang);
         }
 
+        if self.cfg_draft.use_web_driver && matches!(self.tab, Tab::Mouse | Tab::Headset) {
+            self.tab = Tab::Devices;
+        }
+
         // Top navigation bar
         egui::TopBottomPanel::top("top_nav").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("OpenATKHUB");
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Devices, &s.tab_devices);
-                ui.selectable_value(&mut self.tab, Tab::Mouse, &s.tab_mouse);
-                ui.selectable_value(&mut self.tab, Tab::Headset, &s.tab_headset);
+                if !self.cfg_draft.use_web_driver {
+                    ui.selectable_value(&mut self.tab, Tab::Mouse, &s.tab_mouse);
+                    ui.selectable_value(&mut self.tab, Tab::Headset, &s.tab_headset);
+                }
                 ui.selectable_value(&mut self.tab, Tab::AutoProfile, &s.tab_auto_profile);
                 ui.selectable_value(&mut self.tab, Tab::Settings, &s.tab_settings);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -241,6 +256,8 @@ impl eframe::App for OpenAtkApp {
             });
         });
 
+        self.render_web_driver_warning_modal(ctx, &s);
+
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 }
@@ -250,11 +267,32 @@ impl OpenAtkApp {
         ui.heading(&s.devices_heading);
         ui.add_space(6.0);
 
+        let use_web_driver = self.cfg_draft.use_web_driver;
+        if use_web_driver {
+            let mut open_requested = false;
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(&s.web_driver_mode_notice);
+                    if ui.button(&s.btn_change_device_settings).clicked() {
+                        open_requested = true;
+                    }
+                });
+            });
+            if let Some(ref err) = self.web_driver_open_error {
+                ui.colored_label(egui::Color32::RED, s.fmt1(&s.web_driver_open_failed_tpl, err));
+            }
+            if open_requested {
+                self.request_open_web_driver();
+            }
+            ui.add_space(6.0);
+        }
+
         if devices.is_empty() {
             ui.label(&s.devices_empty);
             return;
         }
 
+        let mut open_from_card = false;
         for d in devices {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -335,8 +373,18 @@ impl OpenAtkApp {
                         ));
                     }
                 }
+
+                if use_web_driver {
+                    ui.add_space(4.0);
+                    if ui.button(&s.btn_change_device_settings).clicked() {
+                        open_from_card = true;
+                    }
+                }
             });
             ui.add_space(6.0);
+        }
+        if open_from_card {
+            self.request_open_web_driver();
         }
     }
 
@@ -742,6 +790,33 @@ impl OpenAtkApp {
 
         ui.separator();
         if ui
+            .checkbox(&mut self.cfg_draft.use_web_driver, &s.settings_use_web_driver)
+            .changed()
+        {
+            if self.cfg_draft.use_web_driver && matches!(self.tab, Tab::Mouse | Tab::Headset) {
+                self.tab = Tab::Devices;
+            }
+            let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+        }
+        if self.cfg_draft.use_web_driver {
+            ui.indent("web_driver_sub_opts", |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.cfg_draft.suppress_web_driver_warning,
+                        &s.settings_suppress_web_warning,
+                    )
+                    .changed()
+                {
+                    let _ = self
+                        .backend
+                        .cmd_tx
+                        .send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                }
+            });
+        }
+
+        ui.separator();
+        if ui
             .checkbox(&mut self.autostart_enabled, &s.settings_autostart)
             .changed()
         {
@@ -769,6 +844,102 @@ impl OpenAtkApp {
             self.new_rule_name = stem.clone();
             self.last_auto_rule_name = Some(stem);
         }
+    }
+
+    fn request_open_web_driver(&mut self) {
+        if self.cfg_draft.suppress_web_driver_warning {
+            self.launch_web_driver_url();
+        } else {
+            self.web_driver_dont_warn_draft = false;
+            self.web_driver_open_error = None;
+            self.show_web_driver_warning = true;
+        }
+    }
+
+    fn launch_web_driver_url(&mut self) {
+        match open_external_url(WEB_DRIVER_URL) {
+            Ok(()) => self.web_driver_open_error = None,
+            Err(e) => self.web_driver_open_error = Some(e),
+        }
+    }
+
+    fn render_web_driver_warning_modal(&mut self, ctx: &egui::Context, s: &Strings) {
+        if !self.show_web_driver_warning {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_web_driver_warning = false;
+            return;
+        }
+
+        egui::Area::new(egui::Id::new("web_driver_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(egui::Pos2::ZERO)
+            .show(ctx, |ui| {
+                let screen_rect = ctx.screen_rect();
+                let resp = ui.allocate_rect(screen_rect, egui::Sense::click());
+                ui.painter()
+                    .rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(140));
+                let _ = resp;
+            });
+
+        let mut should_open = false;
+        let mut should_close = false;
+        egui::Window::new(&s.web_driver_modal_title)
+            .id(egui::Id::new("web_driver_warning_modal"))
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([420.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(s.fmt1(&s.web_driver_modal_body_tpl, &WEB_DRIVER_URL));
+                ui.add_space(8.0);
+                ui.checkbox(&mut self.web_driver_dont_warn_draft, &s.web_driver_dont_warn_again);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button(&s.btn_open_url).clicked() {
+                        should_open = true;
+                    }
+                    if ui.button(&s.btn_cancel).clicked() {
+                        should_close = true;
+                    }
+                });
+            });
+
+        if should_open {
+            if self.web_driver_dont_warn_draft {
+                self.cfg_draft.suppress_web_driver_warning = true;
+                let _ = self
+                    .backend
+                    .cmd_tx
+                    .send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+            }
+            self.show_web_driver_warning = false;
+            self.launch_web_driver_url();
+        } else if should_close {
+            self.show_web_driver_warning = false;
+        }
+    }
+}
+
+fn open_external_url(url: &str) -> Result<(), String> {
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as isize) > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW failed (code {})", hinst.0 as isize))
     }
 }
 

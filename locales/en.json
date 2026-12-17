@@ -94,6 +94,17 @@
     "settings_autostart": "Launch minimized to tray on Windows startup",
     "settings_language": "Language:",
     "settings_reload_languages": "Reload Languages",
+    "settings_use_web_driver": "Use Web Driver (configure device details at https://hub.atk.pro/ — minimal mode)",
+    "settings_suppress_web_warning": "Don't show warning before opening Web Driver URL",
+
+    "web_driver_mode_notice": "Web Driver mode active — detailed device settings can be changed at https://hub.atk.pro/.",
+    "btn_change_device_settings": "Change Settings",
+    "web_driver_modal_title": "Open External URL",
+    "web_driver_modal_body_tpl": "To change detailed device settings, the following URL will be opened in your web browser:\n\n{0}\n\nDo you want to continue?",
+    "web_driver_dont_warn_again": "Don't warn me again",
+    "btn_open_url": "Open",
+    "btn_cancel": "Cancel",
+    "web_driver_open_failed_tpl": "Failed to open web browser: {0}",
 
     "tray_open": "Open OpenATKHUB",
     "tray_refresh": "Refresh Devices",

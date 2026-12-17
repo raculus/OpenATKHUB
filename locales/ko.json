@@ -94,6 +94,17 @@
     "settings_autostart": "Windows 시작 시 트레이로 자동 실행",
     "settings_language": "언어 (Language):",
     "settings_reload_languages": "언어 다시 불러오기",
+    "settings_use_web_driver": "웹 드라이버 사용 (https://hub.atk.pro/ 에서 세부 설정 — 최소 기능 모드)",
+    "settings_suppress_web_warning": "웹 드라이버 URL 열기 전 경고창 표시 안 함",
+
+    "web_driver_mode_notice": "웹 드라이버 모드 활성화됨 — 장치 세부 설정은 https://hub.atk.pro/ 에서 변경할 수 있습니다.",
+    "btn_change_device_settings": "설정 변경",
+    "web_driver_modal_title": "외부 URL 열기 확인",
+    "web_driver_modal_body_tpl": "장치 세부 설정을 변경하기 위해 웹 브라우저에서 다음 URL을 엽니다:\n\n{0}\n\n계속하시겠습니까?",
+    "web_driver_dont_warn_again": "다음부터 경고하지 않기",
+    "btn_open_url": "열기",
+    "btn_cancel": "취소",
+    "web_driver_open_failed_tpl": "웹 브라우저 열기 실패: {0}",
 
     "tray_open": "OpenATKHUB 열기",
     "tray_refresh": "기기 새로고침",
