@@ -43,6 +43,8 @@ pub struct Strings {
     pub headset_summary_tpl: String,
     pub on_label: String,
     pub off_label: String,
+    pub btn_device_settings: String,
+    pub btn_back: String,
 
     // Mouse tab
     pub mouse_none: String,

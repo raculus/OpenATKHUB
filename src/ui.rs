@@ -1,3 +1,4 @@
+use crate::app_icon;
 use crate::autostart;
 use crate::config::{AppConfig, ProfileRule, ThemeMode, WEB_DRIVER_URL};
 use crate::i18n::{self, Strings};
@@ -67,6 +68,7 @@ pub struct OpenAtkApp {
     web_driver_open_error: Option<String>,
     applied_dark: Option<bool>,
     last_theme_check: Instant,
+    brand_icon_tex: Option<egui::TextureHandle>,
 }
 
 impl OpenAtkApp {
@@ -97,6 +99,11 @@ impl OpenAtkApp {
             },
         )
         .ok();
+
+        let brand_icon_tex = app_icon::titlebar_color_image().map(|img| {
+            cc.egui_ctx
+                .load_texture("app_brand_icon", img, egui::TextureOptions::LINEAR)
+        });
 
         Self {
             backend,
@@ -136,6 +143,7 @@ impl OpenAtkApp {
             web_driver_open_error: None,
             applied_dark: Some(dark),
             last_theme_check: Instant::now(),
+            brand_icon_tex,
         }
     }
 
@@ -181,6 +189,7 @@ impl OpenAtkApp {
 
         if let Some(ref mp) = self.selected_mouse_path {
             if self.mouse_draft_loaded_for.as_deref() != Some(mp.as_str()) {
+                self.mouse_draft = None;
                 if let Some(m) = devices.iter().find(|d| &d.info.path_display == mp) {
                     if let Some(ref ms) = m.mouse_settings {
                         self.mouse_draft = Some(ms.clone());
@@ -305,8 +314,16 @@ impl eframe::App for OpenAtkApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     // Brand icon + title (also draggable)
-                    let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 4.5, pal.accent);
+                    if let Some(ref tex) = self.brand_icon_tex {
+                        ui.add(
+                            egui::Image::from_texture(tex)
+                                .fit_to_exact_size(egui::vec2(18.0, 18.0))
+                                .rounding(4.0),
+                        );
+                    } else {
+                        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 4.5, pal.accent);
+                    }
                     ui.label(
                         egui::RichText::new("OpenATKHUB")
                             .size(13.5)
@@ -403,10 +420,6 @@ impl eframe::App for OpenAtkApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     nav_tab(ui, &mut self.tab, Tab::Devices, icons::DEVICES, &s.tab_devices, &pal);
-                    if !self.cfg_draft.use_web_driver {
-                        nav_tab(ui, &mut self.tab, Tab::Mouse, icons::MOUSE, &s.tab_mouse, &pal);
-                        nav_tab(ui, &mut self.tab, Tab::Headset, icons::HEADSET, &s.tab_headset, &pal);
-                    }
                     nav_tab(ui, &mut self.tab, Tab::AutoProfile, icons::AUTO_PROFILE, &s.tab_auto_profile, &pal);
                     nav_tab(ui, &mut self.tab, Tab::Settings, icons::SETTINGS, &s.tab_settings, &pal);
                 });
@@ -474,9 +487,6 @@ impl eframe::App for OpenAtkApp {
 
 impl OpenAtkApp {
     fn render_devices_tab(&mut self, ui: &mut egui::Ui, devices: &[DeviceRuntime], s: &Strings, pal: &Palette) {
-        section_header(ui, &s.devices_heading, None, pal);
-        ui.add_space(8.0);
-
         let use_web_driver = self.cfg_draft.use_web_driver;
         if use_web_driver {
             let mut open_requested = false;
@@ -586,11 +596,9 @@ impl OpenAtkApp {
                 });
 
                 // Specs + quick actions row
-                if d.mouse_settings.is_some() || d.headset_status.as_ref().is_some_and(|hs| hs.battery.is_online) || use_web_driver {
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
 
                 if let Some(ref ms) = d.mouse_settings {
                     ui.horizontal_wrapped(|ui| {
@@ -609,7 +617,7 @@ impl OpenAtkApp {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !use_web_driver {
-                                if subtle_button(ui, icons::SETTINGS, &s.tab_mouse, pal).clicked() {
+                                if subtle_button(ui, icons::SETTINGS, &s.btn_device_settings, pal).clicked() {
                                     jump_to_mouse = Some(d.info.path_display.clone());
                                 }
                             }
@@ -625,31 +633,36 @@ impl OpenAtkApp {
                             ui.label(egui::RichText::new(&s.quick_profile_switch).size(12.0).color(pal.text_muted));
                         });
                     });
-                }
-
-                if let Some(ref hs) = d.headset_status {
-                    if hs.battery.is_online {
-                        let eq_name = match hs.eq_mode {
-                            0 => "Game 1",
-                            1 => "Game 2",
-                            2 => "Custom",
-                            _ => "Unknown",
-                        };
-                        let s71 = if hs.surround_71 { &s.on_label } else { &s.off_label };
-                        let sp = if hs.spatial_sound { &s.on_label } else { &s.off_label };
-                        ui.horizontal_wrapped(|ui| {
-                            badge_chip(ui, &format!("EQ: {eq_name}"), pal.bg_elevated, pal.text_secondary);
-                            badge_chip(ui, &format!("7.1: {s71}"), pal.bg_elevated, pal.text_secondary);
-                            badge_chip(ui, &format!("Spatial: {sp}"), pal.bg_elevated, pal.text_secondary);
-                            if !use_web_driver {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if subtle_button(ui, icons::SETTINGS, &s.tab_headset, pal).clicked() {
-                                        jump_to_headset = Some(d.info.path_display.clone());
-                                    }
-                                });
+                } else if let Some(ref hs) = d.headset_status.as_ref().filter(|hs| hs.battery.is_online) {
+                    let eq_name = match hs.eq_mode {
+                        0 => "Game 1",
+                        1 => "Game 2",
+                        2 => "Custom",
+                        _ => "Unknown",
+                    };
+                    let s71 = if hs.surround_71 { &s.on_label } else { &s.off_label };
+                    let sp = if hs.spatial_sound { &s.on_label } else { &s.off_label };
+                    ui.horizontal_wrapped(|ui| {
+                        badge_chip(ui, &format!("EQ: {eq_name}"), pal.bg_elevated, pal.text_secondary);
+                        badge_chip(ui, &format!("7.1: {s71}"), pal.bg_elevated, pal.text_secondary);
+                        badge_chip(ui, &format!("Spatial: {sp}"), pal.bg_elevated, pal.text_secondary);
+                        if !use_web_driver {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if subtle_button(ui, icons::SETTINGS, &s.btn_device_settings, pal).clicked() {
+                                    jump_to_headset = Some(d.info.path_display.clone());
+                                }
+                            });
+                        }
+                    });
+                } else if !use_web_driver {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if subtle_button(ui, icons::SETTINGS, &s.btn_device_settings, pal).clicked() {
+                            match d.info.kind {
+                                DeviceKind::Mouse => jump_to_mouse = Some(d.info.path_display.clone()),
+                                DeviceKind::Headset => jump_to_headset = Some(d.info.path_display.clone()),
                             }
-                        });
-                    }
+                        }
+                    });
                 }
 
                 if use_web_driver {
@@ -663,12 +676,30 @@ impl OpenAtkApp {
         }
 
         if let Some(path) = jump_to_mouse {
-            self.selected_mouse_path = Some(path);
-            self.mouse_draft_loaded_for = None;
+            self.selected_mouse_path = Some(path.clone());
+            self.mouse_draft = devices
+                .iter()
+                .find(|d| d.info.path_display == path)
+                .and_then(|d| d.mouse_settings.clone());
+            self.mouse_draft_loaded_for = self.mouse_draft.as_ref().map(|_| path);
             self.tab = Tab::Mouse;
         } else if let Some(path) = jump_to_headset {
-            self.selected_headset_path = Some(path);
-            self.headset_draft_loaded_for = None;
+            self.selected_headset_path = Some(path.clone());
+            if let Some(st) = devices
+                .iter()
+                .find(|d| d.info.path_display == path)
+                .and_then(|d| d.headset_status.as_ref())
+            {
+                self.headset_eq = st.eq_mode;
+                self.headset_surround_71 = st.surround_71;
+                self.headset_spatial = st.spatial_sound;
+                self.headset_sidetone_on = st.sidetone_on;
+                self.headset_sidetone_vol = st.sidetone_volume;
+                self.headset_auto_off = st.auto_power_off;
+                self.headset_draft_loaded_for = Some(path);
+            } else {
+                self.headset_draft_loaded_for = None;
+            }
             self.tab = Tab::Headset;
         }
         if open_from_card {
@@ -679,6 +710,11 @@ impl OpenAtkApp {
     fn render_mouse_tab(&mut self, ui: &mut egui::Ui, devices: &[DeviceRuntime], s: &Strings, pal: &Palette) {
         let mice: Vec<&DeviceRuntime> = devices.iter().filter(|d| d.info.kind == DeviceKind::Mouse).collect();
         if mice.is_empty() {
+            if subtle_button(ui, icons::BACK, &s.btn_back, pal).clicked() {
+                self.tab = Tab::Devices;
+                return;
+            }
+            ui.add_space(8.0);
             section_card(ui, pal, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(18.0);
@@ -695,6 +731,7 @@ impl OpenAtkApp {
             return;
         };
 
+        let mut go_back = false;
         if let Some(m) = mice.iter().find(|d| &d.info.path_display == path) {
             ui.horizontal(|ui| {
                 device_icon_badge(ui, DeviceKind::Mouse, m.battery.as_ref().is_none_or(|b| b.is_online), pal);
@@ -714,8 +751,17 @@ impl OpenAtkApp {
                         );
                     }
                 });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if subtle_button(ui, icons::BACK, &s.btn_back, pal).clicked() {
+                        go_back = true;
+                    }
+                });
             });
             ui.add_space(8.0);
+        }
+        if go_back {
+            self.tab = Tab::Devices;
+            return;
         }
 
         let Some(ref mut draft) = self.mouse_draft else {
@@ -760,7 +806,7 @@ impl OpenAtkApp {
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&s.mouse_dpi_stages).strong().color(pal.text_primary));
-                if ui.add(egui::Slider::new(&mut draft.dpi_stages_count, 1..=8)).changed() {
+                if accent_slider(ui, egui::Slider::new(&mut draft.dpi_stages_count, 1..=8), pal).changed() {
                     draft.dpi_values.resize(draft.dpi_stages_count as usize, (800, 800));
                     if draft.current_dpi_stage >= draft.dpi_stages_count {
                         draft.current_dpi_stage = draft.dpi_stages_count - 1;
@@ -812,15 +858,17 @@ impl OpenAtkApp {
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&s.mouse_debounce).color(pal.text_primary));
-                ui.add(egui::Slider::new(&mut draft.debounce_ms, 0..=20));
+                accent_slider(ui, egui::Slider::new(&mut draft.debounce_ms, 0..=20), pal);
             });
 
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&s.mouse_lod).color(pal.text_primary));
                 if draft.lod >= 7 {
-                    ui.add(
+                    accent_slider(
+                        ui,
                         egui::Slider::new(&mut draft.lod, 7..=17)
                             .custom_formatter(|v, _| format!("{:.1}mm", v / 10.0)),
+                        pal,
                     );
                 } else {
                     if pill_button(ui, draft.lod == 0, &s.mouse_lod_low, pal).clicked() {
@@ -850,7 +898,11 @@ impl OpenAtkApp {
 
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&s.mouse_sleep_time).color(pal.text_primary));
-                ui.add(egui::Slider::new(&mut draft.sleep_time_sec, 10..=1800).step_by(10.0));
+                accent_slider(
+                    ui,
+                    egui::Slider::new(&mut draft.sleep_time_sec, 10..=1800).step_by(10.0),
+                    pal,
+                );
             });
 
             ui.add_space(4.0);
@@ -875,6 +927,11 @@ impl OpenAtkApp {
     fn render_headset_tab(&mut self, ui: &mut egui::Ui, devices: &[DeviceRuntime], s: &Strings, pal: &Palette) {
         let headsets: Vec<&DeviceRuntime> = devices.iter().filter(|d| d.info.kind == DeviceKind::Headset).collect();
         if headsets.is_empty() {
+            if subtle_button(ui, icons::BACK, &s.btn_back, pal).clicked() {
+                self.tab = Tab::Devices;
+                return;
+            }
+            ui.add_space(8.0);
             section_card(ui, pal, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(18.0);
@@ -889,6 +946,7 @@ impl OpenAtkApp {
         let Some(ref path) = self.selected_headset_path.clone() else {
             return;
         };
+        let mut go_back = false;
         let selected_headset = headsets.iter().find(|d| &d.info.path_display == path);
         if let Some(h) = selected_headset {
             let is_online = h.battery.as_ref().is_none_or(|b| b.is_online);
@@ -912,7 +970,16 @@ impl OpenAtkApp {
                         }
                     }
                 });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if subtle_button(ui, icons::BACK, &s.btn_back, pal).clicked() {
+                        go_back = true;
+                    }
+                });
             });
+            if go_back {
+                self.tab = Tab::Devices;
+                return;
+            }
             if !is_online {
                 ui.add_space(8.0);
                 section_card(ui, pal, |ui| {
@@ -944,11 +1011,11 @@ impl OpenAtkApp {
 
             ui.horizontal(|ui| {
                 ui.label(&s.headset_sidetone_vol);
-                ui.add(egui::Slider::new(&mut self.headset_sidetone_vol, 0..=15));
+                accent_slider(ui, egui::Slider::new(&mut self.headset_sidetone_vol, 0..=15), pal);
             });
             ui.horizontal(|ui| {
                 ui.label(&s.headset_auto_off);
-                ui.add(egui::Slider::new(&mut self.headset_auto_off, 0..=60));
+                accent_slider(ui, egui::Slider::new(&mut self.headset_auto_off, 0..=60), pal);
             });
         });
 
@@ -985,7 +1052,7 @@ impl OpenAtkApp {
             });
             ui.horizontal(|ui| {
                 ui.label(&s.auto_debounce);
-                ui.add(egui::Slider::new(&mut self.cfg_draft.debounce_ms, 100..=1500));
+                accent_slider(ui, egui::Slider::new(&mut self.cfg_draft.debounce_ms, 100..=1500), pal);
             });
             ui.label(
                 egui::RichText::new(s.fmt1(&s.auto_current_fg_tpl, &current_fg))
@@ -1256,15 +1323,19 @@ impl OpenAtkApp {
             ui.checkbox(&mut self.cfg_draft.battery_alert.enabled, &s.settings_battery_enable);
             ui.horizontal(|ui| {
                 ui.label(&s.settings_battery_threshold);
-                ui.add(egui::Slider::new(&mut self.cfg_draft.battery_alert.threshold, 5..=50));
+                accent_slider(ui, egui::Slider::new(&mut self.cfg_draft.battery_alert.threshold, 5..=50), pal);
             });
             ui.horizontal(|ui| {
                 ui.label(&s.settings_battery_span);
-                ui.add(egui::Slider::new(&mut self.cfg_draft.battery_alert.level_span, 1..=20));
+                accent_slider(ui, egui::Slider::new(&mut self.cfg_draft.battery_alert.level_span, 1..=20), pal);
             });
             ui.horizontal(|ui| {
                 ui.label(&s.settings_poll_interval);
-                ui.add(egui::Slider::new(&mut self.cfg_draft.battery_alert.poll_interval_secs, 15..=600));
+                accent_slider(
+                    ui,
+                    egui::Slider::new(&mut self.cfg_draft.battery_alert.poll_interval_secs, 15..=600),
+                    pal,
+                );
             });
         });
 
@@ -1573,7 +1644,8 @@ fn section_card(ui: &mut egui::Ui, pal: &Palette, add_contents: impl FnOnce(&mut
 }
 
 fn nav_tab(ui: &mut egui::Ui, current: &mut Tab, target: Tab, icon: &str, label: &str, pal: &Palette) {
-    let selected = *current == target;
+    let selected = *current == target
+        || (target == Tab::Devices && matches!(*current, Tab::Mouse | Tab::Headset));
     let mut job = egui::text::LayoutJob::default();
     let fg = if selected { pal.accent_text } else { pal.text_secondary };
     job.append(
@@ -1750,11 +1822,23 @@ fn device_icon_badge(ui: &mut egui::Ui, kind: DeviceKind, is_online: bool, pal: 
     );
 }
 
+fn accent_slider(ui: &mut egui::Ui, slider: egui::Slider<'_>, pal: &Palette) -> egui::Response {
+    ui.scope(|ui| {
+        let visuals = &mut ui.style_mut().visuals;
+        visuals.slider_trailing_fill = true;
+        visuals.selection.bg_fill = pal.accent;
+        visuals.widgets.active.bg_fill = pal.accent;
+        ui.add(slider)
+    })
+    .inner
+}
+
 fn battery_ring_widget(ui: &mut egui::Ui, level: u8, is_charging: bool, pal: &Palette) {
-    let size = 44.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let ring_size = 44.0;
+    let bolt_space = if is_charging { 20.0 } else { 0.0 };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ring_size + bolt_space, ring_size), egui::Sense::hover());
     let painter = ui.painter();
-    let center = rect.center();
+    let center = egui::pos2(rect.right() - ring_size * 0.5, rect.center().y);
     let radius = 18.0;
     let stroke_w = 3.2_f32;
 
@@ -1785,29 +1869,23 @@ fn battery_ring_widget(ui: &mut egui::Ui, level: u8, is_charging: bool, pal: &Pa
     }
 
     if is_charging {
+        let bolt_pos = egui::pos2(rect.left() + 8.0, center.y);
         painter.text(
-            center + egui::vec2(0.0, -4.5),
-            egui::Align2::CENTER_CENTER,
-            format!("{level}%"),
-            egui::FontId::proportional(10.0),
-            pal.text_primary,
-        );
-        painter.text(
-            center + egui::vec2(0.0, 7.5),
+            bolt_pos,
             egui::Align2::CENTER_CENTER,
             icons::LIGHTNING,
-            egui::FontId::new(9.5, egui::FontFamily::Name("icons".into())),
+            egui::FontId::new(14.5, egui::FontFamily::Name("icons".into())),
             pal.accent,
         );
-    } else {
-        painter.text(
-            center,
-            egui::Align2::CENTER_CENTER,
-            format!("{level}%"),
-            egui::FontId::proportional(11.0),
-            pal.text_primary,
-        );
     }
+
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        format!("{level}%"),
+        egui::FontId::proportional(11.0),
+        pal.text_primary,
+    );
 }
 
 fn open_external_url(url: &str) -> Result<(), String> {

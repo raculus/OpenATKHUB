@@ -2,7 +2,7 @@
   "code": "ko",
   "name": "한국어",
   "strings": {
-    "tab_devices": "기기 / 배터리",
+    "tab_devices": "기기",
     "tab_mouse": "마우스 설정",
     "tab_headset": "헤드셋 설정",
     "tab_auto_profile": "자동 프로필",
@@ -24,6 +24,8 @@
     "headset_summary_tpl": "EQ: {0} | 7.1 서라운드: {1} | 공간음향: {2} | 펌웨어: {3}",
     "on_label": "ON",
     "off_label": "OFF",
+    "btn_device_settings": "설정",
+    "btn_back": "뒤로",
 
     "mouse_none": "연결된 ATK 마우스가 없습니다.",
     "mouse_heading_tpl": "마우스 설정 - {0}",

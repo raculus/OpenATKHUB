@@ -36,6 +36,7 @@ pub mod icons {
     pub const WINDOW: &str = "\u{E737}";
     pub const ADD: &str = "\u{E710}";
     pub const CHECK: &str = "\u{E73E}";
+    pub const BACK: &str = "\u{E72B}";
     pub const WIN_MINIMIZE: &str = "\u{E921}";
     pub const WIN_MAXIMIZE: &str = "\u{E922}";
     pub const WIN_RESTORE: &str = "\u{E923}";
@@ -249,6 +250,7 @@ pub fn apply_egui_theme(ctx: &egui::Context, dark: bool) {
 
     visuals.selection.bg_fill = p.accent_soft;
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visuals.slider_trailing_fill = true;
 
     visuals.widgets.noninteractive.bg_fill = p.bg_card;
     visuals.widgets.noninteractive.weak_bg_fill = p.bg_card;

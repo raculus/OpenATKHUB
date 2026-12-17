@@ -176,58 +176,7 @@ impl AppTray {
     }
 }
 
-/// Generate a crisp 32x32 RGBA icon (dark rounded circle with ATK orange accent ring & chevron).
-pub fn app_icon_rgba() -> (Vec<u8>, u32, u32) {
-    const W: usize = 32;
-    const H: usize = 32;
-    let mut rgba = vec![0u8; W * H * 4];
-    for y in 0..H {
-        for x in 0..W {
-            let idx = (y * W + x) * 4;
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let r = (dx * dx + dy * dy).sqrt();
-            if r <= 14.5 {
-                if r >= 12.0 {
-                    rgba[idx] = 0xF9;
-                    rgba[idx + 1] = 0x73;
-                    rgba[idx + 2] = 0x16;
-                    rgba[idx + 3] = 0xFF;
-                } else {
-                    rgba[idx] = 0x18;
-                    rgba[idx + 1] = 0x1A;
-                    rgba[idx + 2] = 0x1F;
-                    rgba[idx + 3] = 0xFF;
-                }
-            }
-        }
-    }
-    // Draw a crisp 'A' chevron inside
-    for y in 8..24 {
-        let t = (y - 8) as i32;
-        let lx = (15 - t / 2).clamp(6, 25) as usize;
-        let rx = (16 + t / 2).clamp(6, 25) as usize;
-        for &px in &[lx, lx + 1, rx - 1, rx] {
-            let idx = (y * W + px) * 4;
-            rgba[idx] = 0xFF;
-            rgba[idx + 1] = 0xFF;
-            rgba[idx + 2] = 0xFF;
-            rgba[idx + 3] = 0xFF;
-        }
-        if y == 18 || y == 19 {
-            for px in lx..=rx {
-                let idx = (y * W + px) * 4;
-                rgba[idx] = 0xF9;
-                rgba[idx + 1] = 0x73;
-                rgba[idx + 2] = 0x16;
-                rgba[idx + 3] = 0xFF;
-            }
-        }
-    }
-    (rgba, W as u32, H as u32)
-}
-
 fn build_icon() -> Icon {
-    let (rgba, w, h) = app_icon_rgba();
+    let (rgba, w, h) = crate::app_icon::tray_icon_rgba();
     Icon::from_rgba(rgba, w, h).expect("valid tray icon")
 }

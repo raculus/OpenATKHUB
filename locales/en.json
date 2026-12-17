@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "strings": {
-    "tab_devices": "Devices / Battery",
+    "tab_devices": "Devices",
     "tab_mouse": "Mouse",
     "tab_headset": "Headset",
     "tab_auto_profile": "Auto Profile",
@@ -24,6 +24,8 @@
     "headset_summary_tpl": "EQ: {0} | 7.1 Surround: {1} | Spatial: {2} | FW: {3}",
     "on_label": "ON",
     "off_label": "OFF",
+    "btn_device_settings": "Settings",
+    "btn_back": "Back",
 
     "mouse_none": "No connected ATK mouse found.",
     "mouse_heading_tpl": "Mouse Settings - {0}",

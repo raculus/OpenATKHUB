@@ -55,7 +55,6 @@ enum HitAction {
     OpenMouse(usize),
     OpenHeadset(usize),
     Refresh,
-    OpenSettings,
     Quit,
 }
 
@@ -396,12 +395,6 @@ fn refresh_popup_snapshot(st: &mut PopupState) {
             is_danger: false,
         },
         PopupMenuRow {
-            icon: icons::SETTINGS,
-            label: s.tray_settings.clone(),
-            action: HitAction::OpenSettings,
-            is_danger: false,
-        },
-        PopupMenuRow {
             icon: icons::POWER,
             label: s.tray_quit.clone(),
             action: HitAction::Quit,
@@ -706,12 +699,6 @@ fn execute_action(
             shared.pending_show.store(true, Ordering::Release);
             ctx.request_repaint();
         }
-        HitAction::OpenSettings => {
-            shared.pending_tab.store(TAB_REQ_SETTINGS, Ordering::Release);
-            crate::tray::restore_window(main_hwnd);
-            shared.pending_show.store(true, Ordering::Release);
-            ctx.request_repaint();
-        }
         HitAction::Refresh => {
             let _ = backend.cmd_tx.send(WorkerCommand::RefreshAll);
             shared.draft_dirty.store(true, Ordering::Release);
@@ -871,7 +858,7 @@ unsafe fn paint_popup(hwnd: HWND) {
         };
         let font_icon_lg = create_ui_font(icon_font_name, s_px(21.0, sc), 400);
         let font_icon_sm = create_ui_font(icon_font_name, s_px(15.0, sc), 400);
-        let font_icon_bolt = create_ui_font(icon_font_name, s_px(9.5, sc), 400);
+        let font_icon_bolt = create_ui_font(icon_font_name, s_px(13.5, sc), 400);
         let font_title = create_ui_font("Malgun Gothic", s_px(13.5, sc), 600);
         let font_sub = create_ui_font("Malgun Gothic", s_px(10.5, sc), 400);
         let font_pct = create_ui_font("Malgun Gothic", s_px(10.0, sc), 700);
@@ -916,7 +903,11 @@ unsafe fn paint_popup(hwnd: HWND) {
 
                 // Device name (+ optional offline subtitle)
                 let text_right = if card.is_online && card.battery_level.is_some() {
-                    r.right - s_px(56.0, sc)
+                    if card.is_charging {
+                        r.right - s_px(72.0, sc)
+                    } else {
+                        r.right - s_px(56.0, sc)
+                    }
                 } else {
                     r.right - s_px(14.0, sc)
                 };
@@ -957,7 +948,7 @@ unsafe fn paint_popup(hwnd: HWND) {
                     draw_text(mem_dc, &card.name, &mut name_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 }
 
-                // Battery percentage & charging bolt inside ring
+                // Battery percentage inside ring & charging bolt to the left of ring
                 if card.is_online {
                     if let Some(level) = card.battery_level {
                         let cx = r.right - s_px(30.0, sc);
@@ -966,32 +957,24 @@ unsafe fn paint_popup(hwnd: HWND) {
                         SetTextColor(mem_dc, colors.text_primary.to_colorref());
                         let _ = SelectObject(mem_dc, font_pct);
 
-                        if card.is_charging {
-                            let mut pct_rect = RECT {
-                                left: cx - s_px(17.0, sc),
-                                top: cy - s_px(13.0, sc),
-                                right: cx + s_px(17.0, sc),
-                                bottom: cy + s_px(2.0, sc),
-                            };
-                            draw_text(mem_dc, &pct_str, &mut pct_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        let mut pct_rect = RECT {
+                            left: cx - s_px(17.0, sc),
+                            top: cy - s_px(14.0, sc),
+                            right: cx + s_px(17.0, sc),
+                            bottom: cy + s_px(14.0, sc),
+                        };
+                        draw_text(mem_dc, &pct_str, &mut pct_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
+                        if card.is_charging {
                             let mut bolt_rect = RECT {
-                                left: cx - s_px(12.0, sc),
-                                top: cy + s_px(1.0, sc),
-                                right: cx + s_px(12.0, sc),
-                                bottom: cy + s_px(13.0, sc),
+                                left: cx - s_px(38.0, sc),
+                                top: r.top,
+                                right: cx - s_px(21.0, sc),
+                                bottom: r.bottom,
                             };
                             let _ = SelectObject(mem_dc, font_icon_bolt);
                             SetTextColor(mem_dc, colors.accent.to_colorref());
                             draw_text(mem_dc, icons::LIGHTNING, &mut bolt_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                        } else {
-                            let mut pct_rect = RECT {
-                                left: cx - s_px(17.0, sc),
-                                top: cy - s_px(12.0, sc),
-                                right: cx + s_px(17.0, sc),
-                                bottom: cy + s_px(12.0, sc),
-                            };
-                            draw_text(mem_dc, &pct_str, &mut pct_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                         }
                     }
                 }

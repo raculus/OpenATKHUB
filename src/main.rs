@@ -1,3 +1,4 @@
+mod app_icon;
 mod autostart;
 mod config;
 mod i18n;
@@ -164,17 +165,13 @@ fn main() {
     let start_minimized = args.iter().any(|a| a == "--minimized");
     let backend = state::spawn_backend();
 
-    let (icon_rgba, icon_w, icon_h) = tray::app_icon_rgba();
+    let icon_data = app_icon::window_icon_data();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([740.0, 580.0])
             .with_min_inner_size([560.0, 440.0])
             .with_decorations(false)
-            .with_icon(std::sync::Arc::new(eframe::egui::IconData {
-                rgba: icon_rgba,
-                width: icon_w,
-                height: icon_h,
-            }))
+            .with_icon(std::sync::Arc::new(icon_data))
             .with_title("OpenATKHUB"),
         ..Default::default()
     };
