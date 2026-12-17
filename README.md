@@ -6,9 +6,11 @@ Lightweight, open-source Rust replacement for **ATK HUB** (Electron) on Windows 
 
 ## Screenshots
 <p align="center">
-  <img src="https://github.com/user-attachments/assets/bcbf3007-aef5-4e4a-8aeb-7c8a75c260cd" width="32%" alt="앱 스크린샷 1" />
-  <img src="https://github.com/user-attachments/assets/67851182-5b75-41dd-aabf-3eca12b9178e" width="32%" alt="앱 스크린샷 2" />
-  <img src="https://github.com/user-attachments/assets/eecf122e-9735-4f4f-9875-978cdd1be173" width="32%" alt="앱 스크린샷 3" />
+  <img src="https://github.com/user-attachments/assets/bcbf3007-aef5-4e4a-8aeb-7c8a75c260cd" width="48%" alt="app screenshot 1" />
+  <img src="https://github.com/user-attachments/assets/67851182-5b75-41dd-aabf-3eca12b9178e" width="48%" alt="app screenshot 2" />
+  <br />
+  <img src="https://github.com/user-attachments/assets/eecf122e-9735-4f4f-9875-978cdd1be173" width="60%" alt="app screenshot 3" />
+  <img src="https://github.com/user-attachments/assets/b2bb7c7a-b980-4d7f-b4a3-800d2d2a3036" width="38%" alt="app screenshot 4" />
 </p>
 
 ## Key Highlights
