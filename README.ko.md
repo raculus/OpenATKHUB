@@ -34,7 +34,7 @@ Windows용 **ATK HUB**를 대체하기 위해 Rust로 제작된 경량 오픈소
 - **지원 모델**: ATK N9 V2 Ultimate, ATK Horizon, ATK N9 V2 PRO, ATK N9 V2 ULTRA
 - **지원 기능**:
   - 배터리 잔량(%), 충전 상태, 절전/오프라인 감지 (동글이 연결된 상태에서 헤드셋 전원이 꺼져 있어도 절전 상태로 안전하게 표시)
-  - EQ 모드 (`Game 1` / `Game 2` / `Custom`)
+  - EQ 모드 (`음악` / `게임` / `커스텀`)
   - 7.1 서라운드 사운드 및 공간 음향(Spatial Sound)
   - 마이크 모니터링 / Sidetone (`ON/OFF` 및 볼륨 `0–15`)
   - 자동 전원 끄기 (`0–60 분`, `0 = 끔`)
@@ -70,7 +70,7 @@ cargo build --release
 .\target\release\open-atk-hub.exe --scan
 .\target\release\open-atk-hub.exe --status
 .\target\release\open-atk-hub.exe --set-profile 0   # 0..3 (프로필 1..4)
-.\target\release\open-atk-hub.exe --set-eq 0        # 0=Game1, 1=Game2, 2=Custom
+.\target\release\open-atk-hub.exe --set-eq 0        # 0=음악(Music), 1=게임(Game), 2=커스텀(Custom)
 ```
 
 ## 설정 및 다국어

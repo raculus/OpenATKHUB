@@ -10,7 +10,7 @@ pub struct ProfileRule {
     pub match_exe: String,
     /// Optional Compx mouse onboard profile index (0..=3).
     pub mouse_profile: Option<u8>,
-    /// Optional Bolutek headset EQ mode (0=Game1, 1=Game2, 2=Custom).
+    /// Optional Bolutek headset EQ mode (0=Music, 1=Game, 2=Custom).
     pub headset_eq: Option<u8>,
 }
 
@@ -64,7 +64,7 @@ pub struct AppConfig {
     pub auto_profile_enabled: bool,
     /// Default mouse profile (0..=3) restored when no rule matches.
     pub default_mouse_profile: u8,
-    /// Default headset EQ (0=Game1, 1=Game2, 2=Custom), optional.
+    /// Default headset EQ (0=Music, 1=Game, 2=Custom), optional.
     pub default_headset_eq: Option<u8>,
     /// Debounce delay (ms) after foreground window changes (ATK HUB uses 300ms).
     pub debounce_ms: u64,

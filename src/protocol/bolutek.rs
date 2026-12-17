@@ -25,7 +25,7 @@ pub enum BolutekCmd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadsetStatus {
     pub battery: BatteryInfo,
-    pub eq_mode: u8,         // 0=Game1, 1=Game2, 2=Custom
+    pub eq_mode: u8,         // 0=Music, 1=Game, 2=Custom
     pub surround_71: bool,
     pub spatial_sound: bool,
     pub auto_power_off: u8,  // minutes
@@ -193,7 +193,7 @@ impl BolutekClient {
     }
 
     pub fn set_eq_mode(&self, mode: u8) -> Result<(), String> {
-        // [1 = Write, mode (0=Game1, 1=Game2, 2=Custom)]
+        // [1 = Write, mode (0=Music, 1=Game, 2=Custom)]
         self.send_no_response(BolutekCmd::Eq, &[1, mode.min(2)])
     }
 
@@ -224,7 +224,7 @@ mod tests {
         payload[0] = 101;
         payload[1] = 85; // 85%
         payload[2] = 2;  // Discharge (online)
-        payload[3] = 1;  // Game2
+        payload[3] = 1;  // Game
         payload[4] = 1;  // Surround 7.1 on
         payload[5] = 0;  // Spatial off
         payload[6] = 15; // 15 min

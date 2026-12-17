@@ -776,12 +776,7 @@ impl OpenAtkApp {
                     ui.separator();
                     ui.add_space(4.0);
 
-                    let eq_name = match hs.eq_mode {
-                        0 => "Game 1",
-                        1 => "Game 2",
-                        2 => "Custom",
-                        _ => "Unknown",
-                    };
+                    let eq_name = headset_eq_label(hs.eq_mode, &s);
                     let s71 = if hs.surround_71 { &s.on_label } else { &s.off_label };
                     let sp = if hs.spatial_sound { &s.on_label } else { &s.off_label };
                     ui.horizontal_wrapped(|ui| {
@@ -1191,7 +1186,7 @@ impl OpenAtkApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&s.headset_eq_mode).strong().color(pal.text_primary));
                 ui.add_space(6.0);
-                for (val, label) in [(0u8, "Game 1"), (1, "Game 2"), (2, "Custom")] {
+                for (val, label) in headset_eq_options(&s) {
                     if pill_button(ui, self.headset_draft.eq_mode == val, label, pal).clicked()
                         && self.headset_draft.eq_mode != val
                     {
@@ -1307,7 +1302,12 @@ impl OpenAtkApp {
                                 badge_chip(ui, &s.fmt1(&s.auto_rule_mouse_tpl, &(p + 1)), pal.accent_soft, pal.accent_text);
                             }
                             if let Some(e) = rule.headset_eq {
-                                badge_chip(ui, &s.fmt1(&s.auto_rule_headset_tpl, &(e + 1)), pal.bg_card, pal.text_secondary);
+                                badge_chip(
+                                    ui,
+                                    &s.fmt1(&s.auto_rule_headset_tpl, &headset_eq_label(e, &s)),
+                                    pal.bg_card,
+                                    pal.text_secondary,
+                                );
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
@@ -1462,7 +1462,7 @@ impl OpenAtkApp {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.new_rule_use_headset, &s.auto_use_headset);
                 if self.new_rule_use_headset {
-                    for (eq, lbl) in [(0u8, "Game 1"), (1, "Game 2"), (2, "Custom")] {
+                    for (eq, lbl) in headset_eq_options(&s) {
                         if pill_button(ui, self.new_rule_headset_eq == eq, lbl, pal).clicked() {
                             self.new_rule_headset_eq = eq;
                         }
@@ -2319,6 +2319,25 @@ fn open_external_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// Returns the localized display label for a Bolutek headset EQ mode (`0=Music`, `1=Game`, `2=Custom`).
+fn headset_eq_label(mode: u8, s: &Strings) -> &str {
+    match mode {
+        0 => &s.headset_eq_music,
+        1 => &s.headset_eq_game,
+        2 => &s.headset_eq_custom,
+        _ => &s.headset_eq_unknown,
+    }
+}
+
+/// Returns the ordered `(mode_id, label)` pairs for selectable headset EQ modes.
+fn headset_eq_options(s: &Strings) -> [(u8, &str); 3] {
+    [
+        (0, &s.headset_eq_music),
+        (1, &s.headset_eq_game),
+        (2, &s.headset_eq_custom),
+    ]
+}
+
 fn build_profile_rule(
     raw_name: &str,
     raw_exe: &str,
@@ -2443,10 +2462,12 @@ fn install_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_profile_rule, remove_rule_with_edit_tracking, truncate_chars,
-        upsert_rule_with_edit_tracking, ContinuousEditTracker, EditAction, WidgetInteraction,
+        build_profile_rule, headset_eq_label, headset_eq_options, remove_rule_with_edit_tracking,
+        truncate_chars, upsert_rule_with_edit_tracking, ContinuousEditTracker, EditAction,
+        WidgetInteraction,
     };
     use crate::config::ProfileRule;
+    use crate::i18n;
 
     fn sample_rule(name: &str, exe: &str) -> ProfileRule {
         ProfileRule {
@@ -2657,5 +2678,28 @@ mod tests {
             EditAction::Commit
         );
         assert!(!tracker.dirty);
+    }
+
+    #[test]
+    fn test_headset_eq_labels_and_options_match_order() {
+        let ko = i18n::strings("ko");
+        assert_eq!(
+            headset_eq_options(&ko),
+            [(0, "음악"), (1, "게임"), (2, "커스텀")]
+        );
+        assert_eq!(headset_eq_label(0, &ko), "음악");
+        assert_eq!(headset_eq_label(1, &ko), "게임");
+        assert_eq!(headset_eq_label(2, &ko), "커스텀");
+        assert_eq!(headset_eq_label(99, &ko), "알 수 없음");
+
+        let en = i18n::strings("en");
+        assert_eq!(
+            headset_eq_options(&en),
+            [(0, "Music"), (1, "Game"), (2, "Custom")]
+        );
+        assert_eq!(headset_eq_label(0, &en), "Music");
+        assert_eq!(headset_eq_label(1, &en), "Game");
+        assert_eq!(headset_eq_label(2, &en), "Custom");
+        assert_eq!(headset_eq_label(99, &en), "Unknown");
     }
 }

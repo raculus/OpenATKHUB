@@ -37,7 +37,7 @@ Verified on physical hardware during development:
 - **Windows HID Control Collection**: `UsagePage 0xFF90`, `Usage 0x0001` (64-byte Report ID `0x55`).
 - **Features**:
   - Battery %, charging state, and sleeping/offline detection (gracefully handles powered-off headsets when the wireless dongle remains plugged in)
-  - EQ Mode (`Game 1` / `Game 2` / `Custom`)
+  - EQ Mode (`Music` / `Game` / `Custom`)
   - 7.1 Surround Sound & Spatial Sound
   - Mic Monitoring / Sidetone (`ON/OFF` + volume `0–15`)
   - Auto Power Off (`0–60 min`, `0 = off`)
@@ -74,7 +74,7 @@ cargo build --release
 .\target\release\open-atk-hub.exe --scan
 .\target\release\open-atk-hub.exe --status
 .\target\release\open-atk-hub.exe --set-profile 0   # 0..3 (Profile 1..4)
-.\target\release\open-atk-hub.exe --set-eq 0        # 0=Game1, 1=Game2, 2=Custom
+.\target\release\open-atk-hub.exe --set-eq 0        # 0=Music, 1=Game, 2=Custom
 ```
 
 ## Configuration & Localization
