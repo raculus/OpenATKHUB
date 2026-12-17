@@ -64,7 +64,7 @@ struct HitRegion {
     action: HitAction,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct PopupCard {
     name: String,
     kind: DeviceKind,
@@ -283,6 +283,7 @@ pub fn show_or_toggle(tray_rect: TrayRect, cursor_pos: PhysicalPosition<f64>) {
         }
 
         refresh_popup_snapshot(st);
+        let _ = st.backend.cmd_tx.send(WorkerCommand::RefreshSoft);
 
         let dpi = unsafe { GetDpiForWindow(st.hwnd) };
         st.scale = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
@@ -316,6 +317,47 @@ pub fn show_or_toggle(tray_rect: TrayRect, cursor_pos: PhysicalPosition<f64>) {
             );
             let _ = SetForegroundWindow(st.hwnd);
             let _ = InvalidateRect(st.hwnd, None, false);
+        }
+    });
+}
+
+pub fn refresh_if_visible() {
+    POPUP.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if st.hwnd.0.is_null() || !unsafe { IsWindowVisible(st.hwnd).as_bool() } {
+            return;
+        }
+        let prev_cards = st.cards.clone();
+        let prev_dark = st.is_dark;
+        let prev_hovered = st.hovered_idx;
+        refresh_popup_snapshot(st);
+        st.hovered_idx = prev_hovered;
+        if st.cards != prev_cards || st.is_dark != prev_dark {
+            let (w, h) = compute_layout(st);
+            if w != st.width_px || h != st.height_px {
+                st.width_px = w;
+                st.height_px = h;
+                unsafe {
+                    let _ = SetWindowPos(
+                        st.hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        w,
+                        h,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                    );
+                }
+            }
+            unsafe {
+                let _ = InvalidateRect(st.hwnd, None, false);
+            }
         }
     });
 }
@@ -649,10 +691,7 @@ unsafe extern "system" fn popup_wnd_proc(
                                 st.main_hwnd,
                                 st.ctx.clone(),
                                 Arc::clone(&st.shared),
-                                BackendHandle {
-                                    snapshot: Arc::clone(&st.backend.snapshot),
-                                    cmd_tx: st.backend.cmd_tx.clone(),
-                                },
+                                st.backend.clone(),
                             ));
                         }
                         st.last_hide_at = Some(Instant::now());

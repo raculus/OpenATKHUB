@@ -11,7 +11,7 @@
     "active_rule_tpl": "Active rule: {0}",
 
     "devices_heading": "Connected ATK Devices",
-    "devices_empty": "No connected ATK devices detected. Connect the USB dongle or cable and click 'Refresh'.",
+    "devices_empty": "No connected ATK devices detected. Connect the USB dongle or cable to detect automatically.",
     "kind_mouse": "Mouse",
     "kind_headset": "Headset",
     "status_sleeping_offline": "Sleeping / Offline",
@@ -29,7 +29,7 @@
 
     "mouse_none": "No connected ATK mouse found.",
     "mouse_heading_tpl": "Mouse Settings - {0}",
-    "mouse_loading_hint": "Loading mouse settings. If the mouse is asleep, move it and click 'Refresh'.",
+    "mouse_loading_hint": "Loading mouse settings. If the mouse is asleep, move it to load automatically.",
     "mouse_onboard_profile": "Onboard profile:",
     "mouse_profile_tpl": "Profile {0}",
     "mouse_polling_rate": "Polling rate (Hz):",
@@ -52,7 +52,7 @@
 
     "headset_none": "No connected ATK headset found.",
     "headset_heading_tpl": "Headset Settings - {0}",
-    "headset_sleeping_hint": "Headset is sleeping or offline. Power it on and click 'Refresh'.",
+    "headset_sleeping_hint": "Headset is sleeping or offline. Power it on to reconnect automatically.",
     "headset_eq_mode": "EQ mode:",
     "headset_eq_music": "Music",
     "headset_eq_game": "Game",

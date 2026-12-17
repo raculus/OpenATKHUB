@@ -54,10 +54,7 @@ pub fn init(
         hwnd_raw,
         ctx.clone(),
         Arc::clone(&shared),
-        BackendHandle {
-            snapshot: Arc::clone(&backend.snapshot),
-            cmd_tx: backend.cmd_tx.clone(),
-        },
+        backend.clone(),
     );
 
     let shared_icon = Arc::clone(&shared);
@@ -83,7 +80,7 @@ pub fn init(
         _ => {}
     }));
 
-    let timer_id = unsafe { SetTimer(None, 0, 3000, Some(tray_timer_proc)) };
+    let timer_id = unsafe { SetTimer(None, 0, 1500, Some(tray_timer_proc)) };
     TRAY_HOST.with(|cell| {
         *cell.borrow_mut() = Some(TrayHost {
             tray,
@@ -131,6 +128,7 @@ unsafe extern "system" fn tray_timer_proc(_hwnd: HWND, _msg: u32, _id: usize, _t
         let devices = snap.devices.clone();
         drop(snap);
         host.tray.update_tooltip(&devices, &lang);
+        tray_popup::refresh_if_visible();
     });
 }
 

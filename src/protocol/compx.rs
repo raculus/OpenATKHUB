@@ -412,8 +412,16 @@ impl CompxClient {
 
     pub fn read_settings(&self) -> Result<MouseSettings, String> {
         let mut s = MouseSettings::default();
-        s.profile = self.get_profile().unwrap_or(0);
-        s.firmware_version = self.get_version().unwrap_or_default();
+        let mut any_ok = false;
+
+        if let Ok(profile) = self.get_profile() {
+            s.profile = profile;
+            any_ok = true;
+        }
+        if let Ok(ver) = self.get_version() {
+            s.firmware_version = ver;
+            any_ok = true;
+        }
         if let Ok((cid, mid)) = self.get_cid_mid() {
             s.cid = cid;
             s.mid = mid;
@@ -423,6 +431,11 @@ impl CompxClient {
             s.polling_rate_hz = wire_to_rate(rr[5]);
             s.dpi_stages_count = rr[7].clamp(1, 8);
             s.current_dpi_stage = rr[9].min(s.dpi_stages_count.saturating_sub(1));
+            any_ok = true;
+        }
+
+        if !any_ok {
+            return Err("Mouse did not respond to settings read".to_string());
         }
 
         if let Ok(lod) = self.get_eeprom(eeprom::SILENT_HEIGHT, 2) {

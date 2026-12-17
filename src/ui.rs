@@ -158,10 +158,12 @@ pub struct OpenAtkApp {
     selected_headset_path: Option<String>,
     mouse_draft: Option<MouseSettings>,
     mouse_committed: Option<MouseSettings>,
+    last_seen_mouse_settings: Option<MouseSettings>,
     mouse_draft_loaded_for: Option<String>,
     mouse_edit: ContinuousEditTracker,
     headset_draft: HeadsetDraft,
     headset_committed: HeadsetDraft,
+    last_seen_headset_draft: Option<HeadsetDraft>,
     headset_draft_loaded_for: Option<String>,
     headset_edit: ContinuousEditTracker,
     cfg_draft: AppConfig,
@@ -176,6 +178,7 @@ pub struct OpenAtkApp {
     new_rule_use_headset: bool,
     show_window_picker: bool,
     active_windows: Vec<ActiveWindowInfo>,
+    last_window_picker_refresh: Instant,
     window_picker_filter: String,
     last_auto_rule_name: Option<String>,
     autostart_enabled: bool,
@@ -210,14 +213,14 @@ impl OpenAtkApp {
         theme::set_dwm_dark_mode(hwnd_raw, dark);
         theme::set_dwm_popup_style(hwnd_raw, dark);
 
+        backend.set_ui_context(cc.egui_ctx.clone());
+        backend.set_ui_visible(!start_minimized);
+
         let tray_shared = tray::init(
             &cfg_draft.language,
             hwnd_raw,
             cc.egui_ctx.clone(),
-            BackendHandle {
-                snapshot: Arc::clone(&backend.snapshot),
-                cmd_tx: backend.cmd_tx.clone(),
-            },
+            backend.clone(),
         )
         .ok();
 
@@ -235,10 +238,12 @@ impl OpenAtkApp {
             selected_headset_path: None,
             mouse_draft: None,
             mouse_committed: None,
+            last_seen_mouse_settings: None,
             mouse_draft_loaded_for: None,
             mouse_edit: ContinuousEditTracker::default(),
             headset_draft: HeadsetDraft::default(),
             headset_committed: HeadsetDraft::default(),
+            last_seen_headset_draft: None,
             headset_draft_loaded_for: None,
             headset_edit: ContinuousEditTracker::default(),
             cfg_draft,
@@ -253,6 +258,7 @@ impl OpenAtkApp {
             new_rule_use_headset: false,
             show_window_picker: false,
             active_windows: Vec::new(),
+            last_window_picker_refresh: Instant::now(),
             window_picker_filter: String::new(),
             last_auto_rule_name: None,
             autostart_enabled: autostart::is_enabled(),
@@ -311,29 +317,57 @@ impl OpenAtkApp {
         }
 
         if let Some(ref mp) = self.selected_mouse_path {
+            let device_ms = devices
+                .iter()
+                .find(|d| &d.info.path_display == mp)
+                .and_then(|m| m.mouse_settings.as_ref());
+
             if self.mouse_draft_loaded_for.as_deref() != Some(mp.as_str()) {
                 self.mouse_draft = None;
                 self.mouse_committed = None;
+                self.last_seen_mouse_settings = None;
                 self.mouse_edit.reset();
-                if let Some(m) = devices.iter().find(|d| &d.info.path_display == mp) {
-                    if let Some(ref ms) = m.mouse_settings {
+                if let Some(ms) = device_ms {
+                    self.mouse_draft = Some(ms.clone());
+                    self.mouse_committed = Some(ms.clone());
+                    self.last_seen_mouse_settings = Some(ms.clone());
+                    self.mouse_draft_loaded_for = Some(mp.clone());
+                }
+            } else if let Some(ms) = device_ms {
+                if self.last_seen_mouse_settings.as_ref() != Some(ms) {
+                    self.last_seen_mouse_settings = Some(ms.clone());
+                    if self.mouse_edit.active_key.is_none() && !self.mouse_edit.dirty {
                         self.mouse_draft = Some(ms.clone());
                         self.mouse_committed = Some(ms.clone());
-                        self.mouse_draft_loaded_for = Some(mp.clone());
                     }
                 }
             }
         }
 
         if let Some(ref hp) = self.selected_headset_path {
+            let device_hs = devices
+                .iter()
+                .find(|d| &d.info.path_display == hp)
+                .and_then(|h| h.headset_status.as_ref())
+                .filter(|st| st.battery.is_online);
+
             if self.headset_draft_loaded_for.as_deref() != Some(hp.as_str()) {
+                self.last_seen_headset_draft = None;
                 self.headset_edit.reset();
-                if let Some(h) = devices.iter().find(|d| &d.info.path_display == hp) {
-                    if let Some(ref st) = h.headset_status {
-                        let loaded = HeadsetDraft::from_status(st);
+                if let Some(st) = device_hs {
+                    let loaded = HeadsetDraft::from_status(st);
+                    self.headset_draft = loaded.clone();
+                    self.headset_committed = loaded.clone();
+                    self.last_seen_headset_draft = Some(loaded);
+                    self.headset_draft_loaded_for = Some(hp.clone());
+                }
+            } else if let Some(st) = device_hs {
+                let loaded = HeadsetDraft::from_status(st);
+                if self.last_seen_headset_draft.as_ref() != Some(&loaded) {
+                    self.last_seen_headset_draft = Some(loaded.clone());
+                    if self.headset_edit.active_key.is_none() && !self.headset_edit.dirty {
                         self.headset_draft = loaded.clone();
                         self.headset_committed = loaded;
-                        self.headset_draft_loaded_for = Some(hp.clone());
                     }
                 }
             }
@@ -359,6 +393,7 @@ impl eframe::App for OpenAtkApp {
             if self.initial_frame_done {
                 self.did_initial_hide = true;
                 self.window_hidden = true;
+                self.backend.set_ui_visible(false);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
                 ctx.request_repaint();
@@ -377,6 +412,7 @@ impl eframe::App for OpenAtkApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.window_hidden = true;
+                self.backend.set_ui_visible(false);
             }
         }
 
@@ -404,19 +440,24 @@ impl eframe::App for OpenAtkApp {
             }
             if shared.pending_show.swap(false, Ordering::AcqRel) {
                 self.window_hidden = false;
+                self.backend.set_ui_visible(true);
                 just_restored = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                let _ = self.backend.cmd_tx.send(WorkerCommand::RefreshSoft);
             }
             if shared.draft_dirty.swap(false, Ordering::AcqRel) {
                 self.mouse_draft_loaded_for = None;
                 self.headset_draft_loaded_for = None;
+                self.last_seen_mouse_settings = None;
+                self.last_seen_headset_draft = None;
                 self.mouse_edit.reset();
                 self.headset_edit.reset();
             }
         }
 
+        self.backend.set_ui_visible(!self.window_hidden);
         if self.window_hidden {
             return;
         }
@@ -498,6 +539,8 @@ impl eframe::App for OpenAtkApp {
                         if titlebar_action_button(ui, icons::REFRESH, &s.btn_refresh, &pal).clicked() {
                             self.mouse_draft_loaded_for = None;
                             self.headset_draft_loaded_for = None;
+                            self.last_seen_mouse_settings = None;
+                            self.last_seen_headset_draft = None;
                             self.mouse_edit.reset();
                             self.headset_edit.reset();
                             let _ = self.backend.cmd_tx.send(WorkerCommand::RefreshAll);
@@ -810,6 +853,7 @@ impl OpenAtkApp {
                 .find(|d| d.info.path_display == path)
                 .and_then(|d| d.mouse_settings.clone());
             self.mouse_committed = self.mouse_draft.clone();
+            self.last_seen_mouse_settings = self.mouse_draft.clone();
             self.mouse_edit.reset();
             self.mouse_draft_loaded_for = self.mouse_draft.as_ref().map(|_| path);
             self.tab = Tab::Mouse;
@@ -823,9 +867,11 @@ impl OpenAtkApp {
             {
                 let loaded = HeadsetDraft::from_status(st);
                 self.headset_draft = loaded.clone();
-                self.headset_committed = loaded;
+                self.headset_committed = loaded.clone();
+                self.last_seen_headset_draft = Some(loaded);
                 self.headset_draft_loaded_for = Some(path);
             } else {
+                self.last_seen_headset_draft = None;
                 self.headset_draft_loaded_for = None;
             }
             self.tab = Tab::Headset;
@@ -1462,6 +1508,7 @@ impl OpenAtkApp {
                     self.show_window_picker = !self.show_window_picker;
                     if self.show_window_picker {
                         self.active_windows = monitor::list_active_windows();
+                        self.last_window_picker_refresh = Instant::now();
                         self.window_picker_filter.clear();
                     }
                 }
@@ -1507,6 +1554,10 @@ impl OpenAtkApp {
             }
 
             if self.show_window_picker {
+                if self.last_window_picker_refresh.elapsed() >= Duration::from_secs(2) {
+                    self.active_windows = monitor::list_active_windows();
+                    self.last_window_picker_refresh = Instant::now();
+                }
                 ui.add_space(4.0);
                 egui::Frame::none()
                     .fill(pal.bg_elevated)
@@ -1522,6 +1573,7 @@ impl OpenAtkApp {
                                 }
                                 if subtle_button(ui, icons::REFRESH, &s.btn_refresh_list, pal).clicked() {
                                     self.active_windows = monitor::list_active_windows();
+                                    self.last_window_picker_refresh = Instant::now();
                                 }
                             });
                         });

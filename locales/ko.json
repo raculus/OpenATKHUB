@@ -11,7 +11,7 @@
     "active_rule_tpl": "활성 규칙: {0}",
 
     "devices_heading": "연결된 ATK 기기",
-    "devices_empty": "연결된 ATK 기기가 감지되지 않았습니다. USB 동글 또는 케이블 연결 후 '새로고침'을 눌러주세요.",
+    "devices_empty": "연결된 ATK 기기가 감지되지 않았습니다. USB 동글 또는 케이블을 연결하면 자동으로 감지됩니다.",
     "kind_mouse": "마우스",
     "kind_headset": "헤드셋",
     "status_sleeping_offline": "절전 / 오프라인",
@@ -29,7 +29,7 @@
 
     "mouse_none": "연결된 ATK 마우스가 없습니다.",
     "mouse_heading_tpl": "마우스 설정 - {0}",
-    "mouse_loading_hint": "마우스 설정을 불러오는 중입니다. 마우스가 절전 상태라면 움직인 뒤 '새로고침'을 눌러주세요.",
+    "mouse_loading_hint": "마우스 설정을 불러오는 중입니다. 마우스가 절전 상태라면 움직이면 자동으로 불러옵니다.",
     "mouse_onboard_profile": "온보드 프로필:",
     "mouse_profile_tpl": "프로필 {0}",
     "mouse_polling_rate": "폴링 레이트 (Hz):",
@@ -52,7 +52,7 @@
 
     "headset_none": "연결된 ATK 헤드셋이 없습니다.",
     "headset_heading_tpl": "헤드셋 설정 - {0}",
-    "headset_sleeping_hint": "헤드셋이 절전 또는 오프라인 상태입니다. 전원을 켠 뒤 '새로고침'을 눌러주세요.",
+    "headset_sleeping_hint": "헤드셋이 절전 또는 오프라인 상태입니다. 전원을 켜면 자동으로 다시 연결됩니다.",
     "headset_eq_mode": "EQ 모드:",
     "headset_eq_music": "음악",
     "headset_eq_game": "게임",

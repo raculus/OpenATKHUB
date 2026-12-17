@@ -5,8 +5,11 @@ use crate::notify::BatteryNotifier;
 use crate::protocol::bolutek::{BolutekClient, HeadsetStatus};
 use crate::protocol::compx::{CompxClient, MouseSettings};
 use crate::protocol::{discover_devices, BatteryInfo, DeviceKind, DiscoveredDevice, ProtocolKind};
+use eframe::egui;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -79,6 +82,7 @@ pub struct SharedSnapshot {
 #[derive(Debug)]
 pub enum WorkerCommand {
     RefreshAll,
+    RefreshSoft,
     SetMouseProfile { path: String, profile: u8 },
     ApplyMouseSettings { path: String, settings: MouseSettings },
     ApplyHeadsetSettings {
@@ -94,9 +98,22 @@ pub enum WorkerCommand {
     SaveConfig(AppConfig),
 }
 
+#[derive(Clone)]
 pub struct BackendHandle {
     pub snapshot: Arc<Mutex<SharedSnapshot>>,
     pub cmd_tx: Sender<WorkerCommand>,
+    ui_visible: Arc<AtomicBool>,
+    ui_ctx: Arc<OnceLock<egui::Context>>,
+}
+
+impl BackendHandle {
+    pub fn set_ui_context(&self, ctx: egui::Context) {
+        let _ = self.ui_ctx.set(ctx);
+    }
+
+    pub fn set_ui_visible(&self, visible: bool) {
+        self.ui_visible.store(visible, Ordering::Release);
+    }
 }
 
 pub fn spawn_backend() -> BackendHandle {
@@ -113,13 +130,71 @@ pub fn spawn_backend() -> BackendHandle {
     let (mon_tx, mon_rx) = mpsc::channel::<MonitorEvent>();
     monitor::spawn_monitor(mon_tx);
 
+    let ui_visible = Arc::new(AtomicBool::new(false));
+    let ui_ctx = Arc::new(OnceLock::new());
+
     let snap_clone = Arc::clone(&snapshot);
+    let vis_clone = Arc::clone(&ui_visible);
+    let ctx_clone = Arc::clone(&ui_ctx);
     thread::Builder::new()
         .name("atk-worker".into())
-        .spawn(move || worker_loop(snap_clone, cmd_rx, mon_rx))
+        .spawn(move || worker_loop(snap_clone, cmd_rx, mon_rx, vis_clone, ctx_clone))
         .expect("Failed to spawn worker thread");
 
-    BackendHandle { snapshot, cmd_tx }
+    BackendHandle {
+        snapshot,
+        cmd_tx,
+        ui_visible,
+        ui_ctx,
+    }
+}
+
+fn request_ui_repaint(ui_ctx: &OnceLock<egui::Context>) {
+    if let Some(ctx) = ui_ctx.get() {
+        ctx.request_repaint();
+    }
+}
+
+fn query_device_full(info: &DiscoveredDevice) -> DeviceRuntime {
+    let mut rt = DeviceRuntime {
+        info: info.clone(),
+        battery: None,
+        mouse_settings: None,
+        headset_status: None,
+        last_error: None,
+    };
+    match info.protocol {
+        ProtocolKind::Compx => match CompxClient::open(info) {
+            Ok(client) => {
+                match client.get_battery() {
+                    Ok(b) => {
+                        let online = b.is_online;
+                        rt.battery = Some(b);
+                        if online {
+                            if let Ok(ms) = client.read_settings() {
+                                rt.mouse_settings = Some(ms);
+                            }
+                        }
+                    }
+                    Err(e) => rt.last_error = Some(e),
+                }
+            }
+            Err(e) => rt.last_error = Some(e),
+        },
+        ProtocolKind::Bolutek => match BolutekClient::open(info) {
+            Ok(client) => match client.get_status() {
+                Ok(st) => {
+                    rt.battery = Some(st.battery.clone());
+                    if st.battery.is_online {
+                        rt.headset_status = Some(st);
+                    }
+                }
+                Err(e) => rt.last_error = Some(e),
+            },
+            Err(e) => rt.last_error = Some(e),
+        },
+    }
+    rt
 }
 
 fn scan_and_query_all() -> Vec<DeviceRuntime> {
@@ -128,100 +203,155 @@ fn scan_and_query_all() -> Vec<DeviceRuntime> {
         Err(_) => return Vec::new(),
     };
 
-    discovered
+    discovered.iter().map(query_device_full).collect()
+}
+
+/// Reconcile a newly discovered HID device list against the previous runtime list,
+/// preserving existing device state while detecting additions, removals, or reordering.
+fn reconcile_device_list(
+    prev: Vec<DeviceRuntime>,
+    discovered: Vec<DiscoveredDevice>,
+) -> (Vec<DeviceRuntime>, bool, Vec<bool>) {
+    let prev_paths: Vec<String> = prev.iter().map(|d| d.info.path_display.clone()).collect();
+    let next_paths: Vec<String> = discovered.iter().map(|d| d.path_display.clone()).collect();
+    let topology_changed = prev_paths != next_paths;
+
+    let mut by_path: HashMap<String, DeviceRuntime> = prev
         .into_iter()
-        .map(|info| {
-            let mut rt = DeviceRuntime {
-                info: info.clone(),
+        .map(|rt| (rt.info.path_display.clone(), rt))
+        .collect();
+
+    let mut next = Vec::with_capacity(discovered.len());
+    let mut is_new = Vec::with_capacity(discovered.len());
+    for info in discovered {
+        if let Some(mut existing) = by_path.remove(&info.path_display) {
+            existing.info = info;
+            next.push(existing);
+            is_new.push(false);
+        } else {
+            next.push(DeviceRuntime {
+                info,
                 battery: None,
                 mouse_settings: None,
                 headset_status: None,
                 last_error: None,
-            };
-            match info.protocol {
-                ProtocolKind::Compx => match CompxClient::open(&info) {
-                    Ok(client) => {
-                        match client.get_battery() {
-                            Ok(b) => rt.battery = Some(b),
-                            Err(e) => rt.last_error = Some(e),
-                        }
-                        if let Ok(ms) = client.read_settings() {
-                            rt.mouse_settings = Some(ms);
-                        }
-                    }
-                    Err(e) => rt.last_error = Some(e),
-                },
-                ProtocolKind::Bolutek => match BolutekClient::open(&info) {
-                    Ok(client) => match client.get_status() {
-                        Ok(st) => {
-                            rt.battery = Some(st.battery.clone());
-                            if st.battery.is_online {
-                                rt.headset_status = Some(st);
-                            }
-                        }
-                        Err(e) => rt.last_error = Some(e),
-                    },
-                    Err(e) => rt.last_error = Some(e),
-                },
-            }
-            rt
-        })
-        .collect()
+            });
+            is_new.push(true);
+        }
+    }
+
+    (next, topology_changed, is_new)
 }
 
-fn refresh_batteries(devices: &mut [DeviceRuntime], notifier: &mut BatteryNotifier, cfg: &AppConfig) {
-    for rt in devices.iter_mut() {
-        match rt.info.protocol {
-            ProtocolKind::Compx => {
-                if let Ok(client) = CompxClient::open(&rt.info) {
-                    match client.get_battery() {
-                        Ok(b) => {
-                            notifier.check_and_notify(
-                                &rt.info.path_display,
-                                &rt.info.name,
-                                &b,
-                                &cfg.battery_alert,
-                                &cfg.language,
-                            );
-                            rt.battery = Some(b);
-                            rt.last_error = None;
+fn refresh_single_device(
+    rt: &mut DeviceRuntime,
+    notifier: &mut BatteryNotifier,
+    cfg: &AppConfig,
+    refresh_mouse_settings: bool,
+) {
+    match rt.info.protocol {
+        ProtocolKind::Compx => {
+            if let Ok(client) = CompxClient::open(&rt.info) {
+                match client.get_battery() {
+                    Ok(b) => {
+                        notifier.check_and_notify(
+                            &rt.info.path_display,
+                            &rt.info.name,
+                            &b,
+                            &cfg.battery_alert,
+                            &cfg.language,
+                        );
+                        let woke_up = rt.battery.as_ref().is_none_or(|prev| !prev.is_online) && b.is_online;
+                        rt.battery = Some(b.clone());
+                        rt.last_error = None;
+                        if b.is_online && (rt.mouse_settings.is_none() || woke_up || refresh_mouse_settings) {
+                            if let Ok(ms) = client.read_settings() {
+                                rt.mouse_settings = Some(ms);
+                            }
                         }
-                        Err(e) => rt.last_error = Some(e),
+                    }
+                    Err(e) => {
+                        if let Some(ref mut prev) = rt.battery {
+                            prev.is_online = false;
+                            prev.is_charging = false;
+                        } else {
+                            rt.last_error = Some(e);
+                        }
                     }
                 }
             }
-            ProtocolKind::Bolutek => {
-                if let Ok(client) = BolutekClient::open(&rt.info) {
-                    match client.get_status() {
-                        Ok(st) => {
-                            notifier.check_and_notify(
-                                &rt.info.path_display,
-                                &rt.info.name,
-                                &st.battery,
-                                &cfg.battery_alert,
-                                &cfg.language,
-                            );
-                            rt.battery = Some(st.battery.clone());
-                            if st.battery.is_online {
-                                rt.headset_status = Some(st);
-                            } else if let Some(ref mut prev) = rt.headset_status {
-                                prev.battery.is_online = false;
-                                prev.battery.is_charging = false;
-                            }
-                            rt.last_error = None;
+        }
+        ProtocolKind::Bolutek => {
+            if let Ok(client) = BolutekClient::open(&rt.info) {
+                match client.get_status() {
+                    Ok(st) => {
+                        notifier.check_and_notify(
+                            &rt.info.path_display,
+                            &rt.info.name,
+                            &st.battery,
+                            &cfg.battery_alert,
+                            &cfg.language,
+                        );
+                        rt.battery = Some(st.battery.clone());
+                        if st.battery.is_online {
+                            rt.headset_status = Some(st);
+                        } else if let Some(ref mut prev) = rt.headset_status {
+                            prev.battery.is_online = false;
+                            prev.battery.is_charging = false;
                         }
-                        Err(e) => rt.last_error = Some(e),
+                        rt.last_error = None;
                     }
+                    Err(e) => rt.last_error = Some(e),
                 }
             }
         }
     }
 }
 
+fn sync_and_refresh_devices(
+    devices: &mut Vec<DeviceRuntime>,
+    notifier: &mut BatteryNotifier,
+    cfg: &AppConfig,
+    refresh_existing: bool,
+    refresh_mouse_settings: bool,
+) -> bool {
+    let Ok(discovered) = discover_devices() else {
+        return false;
+    };
+
+    let prev = std::mem::take(devices);
+    let (mut next, topology_changed, is_new) = reconcile_device_list(prev, discovered);
+
+    for (rt, new_dev) in next.iter_mut().zip(is_new.into_iter()) {
+        if new_dev {
+            *rt = query_device_full(&rt.info);
+            if let Some(ref b) = rt.battery {
+                notifier.check_and_notify(
+                    &rt.info.path_display,
+                    &rt.info.name,
+                    b,
+                    &cfg.battery_alert,
+                    &cfg.language,
+                );
+            }
+        } else if refresh_existing
+            || rt.last_error.is_some()
+            || (rt.info.kind == DeviceKind::Mouse && rt.mouse_settings.is_none())
+        {
+            refresh_single_device(rt, notifier, cfg, refresh_mouse_settings);
+        }
+    }
+
+    *devices = next;
+    topology_changed
+}
+
 fn worker_loop(
     snapshot: Arc<Mutex<SharedSnapshot>>,
     cmd_rx: Receiver<WorkerCommand>,
     mon_rx: Receiver<MonitorEvent>,
+    ui_visible: Arc<AtomicBool>,
+    ui_ctx: Arc<OnceLock<egui::Context>>,
 ) {
     let mut notifier = BatteryNotifier::default();
     let mut devices = scan_and_query_all();
@@ -246,9 +376,12 @@ fn worker_loop(
         };
         s.devices = devices.clone();
     }
+    request_ui_repaint(&ui_ctx);
 
     let mut last_poll = Instant::now();
+    let mut last_wake_probe = Instant::now() - Duration::from_secs(10);
     let mut pending_fg: Option<(String, Instant)> = None;
+    let mut pending_device_rescan: Option<Instant> = None;
     let mut last_applied_mouse_profile: Option<u8> = None;
     let mut last_applied_headset_eq: Option<u8> = None;
     let mut pending_sleep_retry_profile: Option<u8> = None;
@@ -259,13 +392,53 @@ fn worker_loop(
             match cmd {
                 WorkerCommand::RefreshAll => {
                     devices = scan_and_query_all();
+                    last_poll = Instant::now();
                     let mut s = snapshot.lock().unwrap();
+                    let cfg = s.config.clone();
+                    for rt in &devices {
+                        if let Some(ref b) = rt.battery {
+                            notifier.check_and_notify(
+                                &rt.info.path_display,
+                                &rt.info.name,
+                                b,
+                                &cfg.battery_alert,
+                                &cfg.language,
+                            );
+                        }
+                    }
                     s.devices = devices.clone();
                     s.status = if devices.is_empty() {
                         StatusEvent::NoDevicesFound
                     } else {
                         StatusEvent::DevicesRefreshed(devices.len())
                     };
+                    drop(s);
+                    request_ui_repaint(&ui_ctx);
+                }
+                WorkerCommand::RefreshSoft => {
+                    if last_poll.elapsed() >= Duration::from_secs(2) {
+                        last_poll = Instant::now();
+                        let cfg = snapshot.lock().unwrap().config.clone();
+                        let was_empty = devices.is_empty();
+                        let changed = sync_and_refresh_devices(
+                            &mut devices,
+                            &mut notifier,
+                            &cfg,
+                            true,
+                            true,
+                        );
+                        let mut s = snapshot.lock().unwrap();
+                        s.devices = devices.clone();
+                        if changed || was_empty || devices.is_empty() {
+                            s.status = if devices.is_empty() {
+                                StatusEvent::NoDevicesFound
+                            } else {
+                                StatusEvent::DevicesConnected(devices.len())
+                            };
+                        }
+                        drop(s);
+                        request_ui_repaint(&ui_ctx);
+                    }
                 }
                 WorkerCommand::SetMouseProfile { path, profile } => {
                     if let Some(rt) = devices.iter_mut().find(|d| d.info.path_display == path) {
@@ -420,6 +593,7 @@ fn worker_loop(
                     }
                 }
                 MonitorEvent::MouseActivity => {
+                    let cfg_now = snapshot.lock().unwrap().config.clone();
                     // Retry profile switch if mouse was previously asleep
                     if let Some(target_profile) = pending_sleep_retry_profile {
                         for rt in devices.iter_mut().filter(|d| d.info.kind == DeviceKind::Mouse) {
@@ -434,17 +608,85 @@ fn worker_loop(
                                         s.devices = devices.clone();
                                         s.status = StatusEvent::SleepResumeProfileApplied(target_profile);
                                     }
+                                    request_ui_repaint(&ui_ctx);
                                     break;
                                 }
                             }
                         }
                     }
+
+                    // Wake-up probe: if any Compx mouse was sleeping or missing settings, refresh it automatically
+                    if last_wake_probe.elapsed() >= Duration::from_secs(3) {
+                        let needs_wake_refresh = devices.iter().any(|d| {
+                            d.info.protocol == ProtocolKind::Compx
+                                && (d.mouse_settings.is_none()
+                                    || d.last_error.is_some()
+                                    || !d.battery.as_ref().is_some_and(|b| b.is_online))
+                        });
+                        if needs_wake_refresh {
+                            last_wake_probe = Instant::now();
+                            let mut any_updated = false;
+                            for rt in devices
+                                .iter_mut()
+                                .filter(|d| d.info.protocol == ProtocolKind::Compx)
+                            {
+                                let was_ready = rt.mouse_settings.is_some()
+                                    && rt.battery.as_ref().is_some_and(|b| b.is_online);
+                                if !was_ready {
+                                    refresh_single_device(rt, &mut notifier, &cfg_now, true);
+                                    if rt.battery.as_ref().is_some_and(|b| b.is_online)
+                                        || rt.mouse_settings.is_some()
+                                    {
+                                        any_updated = true;
+                                    }
+                                }
+                            }
+                            if any_updated {
+                                if let Ok(mut s) = snapshot.lock() {
+                                    s.devices = devices.clone();
+                                    s.status = StatusEvent::DevicesConnected(devices.len());
+                                }
+                                request_ui_repaint(&ui_ctx);
+                            }
+                        }
+                    }
+                }
+                MonitorEvent::DeviceChanged => {
+                    pending_device_rescan = Some(Instant::now());
                 }
             }
         }
 
-        // 3. Apply debounced auto-profile switch (300ms default)
+        // 2b. Debounced HID hot-plug / power-resume rescan
         let cfg = snapshot.lock().unwrap().config.clone();
+        if let Some(ts) = pending_device_rescan {
+            if ts.elapsed() >= Duration::from_millis(450) {
+                pending_device_rescan = None;
+                last_poll = Instant::now();
+                let topology_changed =
+                    sync_and_refresh_devices(&mut devices, &mut notifier, &cfg, true, true);
+                if topology_changed {
+                    last_applied_mouse_profile = None;
+                    last_applied_headset_eq = None;
+                }
+                let current_fg = {
+                    let mut s = snapshot.lock().unwrap();
+                    s.devices = devices.clone();
+                    s.status = if devices.is_empty() {
+                        StatusEvent::NoDevicesFound
+                    } else {
+                        StatusEvent::DevicesConnected(devices.len())
+                    };
+                    s.current_foreground.clone()
+                };
+                if topology_changed && cfg.auto_profile_enabled && !current_fg.is_empty() {
+                    pending_fg = Some((current_fg, Instant::now()));
+                }
+                request_ui_repaint(&ui_ctx);
+            }
+        }
+
+        // 3. Apply debounced auto-profile switch (300ms default)
         if let Some((ref exe_path, ts)) = pending_fg {
             if ts.elapsed() >= Duration::from_millis(cfg.debounce_ms) {
                 let exe_path = exe_path.clone();
@@ -492,6 +734,7 @@ fn worker_loop(
                                     profile: target_mouse,
                                 };
                             }
+                            request_ui_repaint(&ui_ctx);
                         }
                     }
 
@@ -510,20 +753,122 @@ fn worker_loop(
             }
         }
 
-        // 4. Periodic battery poll
-        let poll_interval = Duration::from_secs(cfg.battery_alert.poll_interval_secs.max(10));
+        // 4. Adaptive periodic auto-refresh (fast when UI window is open, configured interval in tray)
+        let ui_visible_now = ui_visible.load(Ordering::Acquire);
+        let configured_poll = Duration::from_secs(cfg.battery_alert.poll_interval_secs.max(10));
+        let has_sleeping = devices.iter().any(|d| {
+            d.battery.as_ref().is_some_and(|b| !b.is_online)
+                || (d.info.kind == DeviceKind::Mouse && d.mouse_settings.is_none())
+        });
+        let poll_interval = if ui_visible_now {
+            Duration::from_secs(if has_sleeping { 10 } else { 5 }).min(configured_poll)
+        } else {
+            configured_poll
+        };
         if last_poll.elapsed() >= poll_interval {
             last_poll = Instant::now();
-            if devices.is_empty() {
-                devices = scan_and_query_all();
-            } else {
-                refresh_batteries(&mut devices, &mut notifier, &cfg);
+            let was_empty = devices.is_empty();
+            let topology_changed = sync_and_refresh_devices(
+                &mut devices,
+                &mut notifier,
+                &cfg,
+                true,
+                ui_visible_now,
+            );
+            if topology_changed {
+                last_applied_mouse_profile = None;
+                last_applied_headset_eq = None;
             }
-            if let Ok(mut s) = snapshot.lock() {
+            let current_fg = {
+                let mut s = snapshot.lock().unwrap();
                 s.devices = devices.clone();
+                if topology_changed || was_empty || devices.is_empty() {
+                    s.status = if devices.is_empty() {
+                        StatusEvent::NoDevicesFound
+                    } else {
+                        StatusEvent::DevicesConnected(devices.len())
+                    };
+                }
+                s.current_foreground.clone()
+            };
+            if topology_changed && cfg.auto_profile_enabled && !current_fg.is_empty() {
+                pending_fg = Some((current_fg, Instant::now()));
             }
+            request_ui_repaint(&ui_ctx);
         }
 
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::SensorKind;
+    use std::ffi::CString;
+
+    fn sample_discovered(path: &str, name: &str) -> DiscoveredDevice {
+        DiscoveredDevice {
+            path: CString::new(path).unwrap(),
+            path_display: path.to_string(),
+            vid: 0x373B,
+            pid: 0x1001,
+            usage_page: 0xFF02,
+            usage: 0x0002,
+            name: name.to_string(),
+            product_string: name.to_string(),
+            kind: DeviceKind::Mouse,
+            protocol: ProtocolKind::Compx,
+            sensor: SensorKind::Paw3950Ultra,
+        }
+    }
+
+    fn sample_runtime(path: &str, name: &str, level: u8) -> DeviceRuntime {
+        DeviceRuntime {
+            info: sample_discovered(path, name),
+            battery: Some(BatteryInfo {
+                level,
+                is_charging: false,
+                is_online: true,
+                voltage_mv: Some(4100),
+            }),
+            mouse_settings: Some(MouseSettings::default()),
+            headset_status: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn test_reconcile_device_list_preserves_existing_and_detects_hotplug() {
+        let prev = vec![
+            sample_runtime("\\\\hid#mouse1", "ATK F1", 80),
+            sample_runtime("\\\\hid#old", "Old Mouse", 50),
+        ];
+        let discovered = vec![
+            sample_discovered("\\\\hid#mouse1", "ATK F1"),
+            sample_discovered("\\\\hid#headset1", "ATK Mercury"),
+        ];
+
+        let (next, changed, is_new) = reconcile_device_list(prev, discovered);
+        assert!(changed);
+        assert_eq!(next.len(), 2);
+        assert_eq!(is_new, vec![false, true]);
+        // Existing device preserves cached battery & settings
+        assert_eq!(next[0].battery.as_ref().unwrap().level, 80);
+        assert!(next[0].mouse_settings.is_some());
+        // New device is flagged as new and starts empty for querying
+        assert_eq!(next[1].info.name, "ATK Mercury");
+        assert!(next[1].battery.is_none());
+    }
+
+    #[test]
+    fn test_reconcile_device_list_unchanged_topology() {
+        let prev = vec![sample_runtime("\\\\hid#mouse1", "ATK F1", 72)];
+        let discovered = vec![sample_discovered("\\\\hid#mouse1", "ATK F1")];
+
+        let (next, changed, is_new) = reconcile_device_list(prev, discovered);
+        assert!(!changed);
+        assert_eq!(is_new, vec![false]);
+        assert_eq!(next[0].battery.as_ref().unwrap().level, 72);
     }
 }
