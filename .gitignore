@@ -1,0 +1,25 @@
+# Rust build artifacts
+/target/
+
+# MSVC / Windows debug & build files
+*.pdb
+*.exe
+*.ilk
+*.exp
+*.lib
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS metadata
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Local logs / temporary files
+*.log
+*.tmp
