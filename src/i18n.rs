@@ -92,8 +92,10 @@ pub struct Strings {
     pub auto_rules_heading: String,
     pub auto_rule_mouse_tpl: String,
     pub auto_rule_headset_tpl: String,
+    pub btn_edit: String,
     pub btn_delete: String,
     pub auto_add_heading: String,
+    pub auto_edit_heading: String,
     pub auto_rule_name: String,
     pub auto_rule_exe: String,
     pub btn_browse: String,
@@ -107,7 +109,7 @@ pub struct Strings {
     pub auto_use_mouse: String,
     pub auto_use_headset: String,
     pub btn_add_rule: String,
-    pub btn_save_config: String,
+    pub btn_save_rule: String,
     pub default_rule_name: String,
 
     // Settings tab

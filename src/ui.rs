@@ -47,6 +47,8 @@ pub struct OpenAtkApp {
     headset_auto_off: u8,
     headset_draft_loaded_for: Option<String>,
     cfg_draft: AppConfig,
+    pending_config_save_at: Option<Instant>,
+    editing_rule_idx: Option<usize>,
     new_rule_name: String,
     new_rule_exe: String,
     new_rule_mouse_profile: u8,
@@ -122,6 +124,8 @@ impl OpenAtkApp {
             headset_auto_off: 10,
             headset_draft_loaded_for: None,
             cfg_draft,
+            pending_config_save_at: None,
+            editing_rule_idx: None,
             new_rule_name: String::new(),
             new_rule_exe: String::new(),
             new_rule_mouse_profile: 1,
@@ -219,12 +223,17 @@ impl OpenAtkApp {
 
 impl Drop for OpenAtkApp {
     fn drop(&mut self) {
+        if self.pending_config_save_at.is_some() {
+            self.save_config();
+        }
         tray::shutdown();
     }
 }
 
 impl eframe::App for OpenAtkApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.flush_pending_config_save_if_due();
+
         // Hide after frame 0 completes because eframe calls window.set_visible(true) after the first frame.
         if self.start_minimized && !self.did_initial_hide {
             if self.initial_frame_done {
@@ -238,10 +247,15 @@ impl eframe::App for OpenAtkApp {
         self.initial_frame_done = true;
 
         // Intercept window close button -> hide to tray unless Quit was clicked
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tray_shared.is_some() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.window_hidden = true;
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.pending_config_save_at.is_some() {
+                self.save_config();
+            }
+            if !self.quitting && self.tray_shared.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.window_hidden = true;
+            }
         }
 
         let mut just_restored = false;
@@ -379,10 +393,7 @@ impl eframe::App for OpenAtkApp {
                                 ThemeMode::Dark
                             };
                             self.sync_theme(ctx, true);
-                            let _ = self
-                                .backend
-                                .cmd_tx
-                                .send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                            self.save_config();
                         }
 
                         // Remaining middle space acts as window drag handle + double-click maximize
@@ -481,7 +492,11 @@ impl eframe::App for OpenAtkApp {
 
         self.render_web_driver_warning_modal(ctx, &s, &pal);
 
-        ctx.request_repaint_after(Duration::from_millis(750));
+        if self.pending_config_save_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(320));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(750));
+        }
     }
 }
 
@@ -528,9 +543,9 @@ impl OpenAtkApp {
         let mut jump_to_mouse: Option<String> = None;
         let mut jump_to_headset: Option<String> = None;
 
-        for d in devices {
+        for (idx, d) in devices.iter().enumerate() {
             let is_online = d.battery.as_ref().is_none_or(|b| b.is_online);
-            section_card(ui, pal, |ui| {
+            let card_resp = clickable_device_card(ui, ("device_card", idx, &d.info.path_display), pal, |ui| {
                 ui.horizontal(|ui| {
                     device_icon_badge(ui, d.info.kind, is_online, pal);
                     ui.add_space(6.0);
@@ -595,12 +610,12 @@ impl OpenAtkApp {
                     });
                 });
 
-                // Specs + quick actions row
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-
                 if let Some(ref ms) = d.mouse_settings {
+                    // Specs + quick actions row
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
                     ui.horizontal_wrapped(|ui| {
                         let dpi_val = ms
                             .dpi_values
@@ -616,11 +631,6 @@ impl OpenAtkApp {
                         );
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !use_web_driver {
-                                if subtle_button(ui, icons::SETTINGS, &s.btn_device_settings, pal).clicked() {
-                                    jump_to_mouse = Some(d.info.path_display.clone());
-                                }
-                            }
                             for p in (0..4u8).rev() {
                                 if pill_button(ui, ms.profile == p, &format!("P{}", p + 1), pal).clicked() {
                                     let _ = self.backend.cmd_tx.send(WorkerCommand::SetMouseProfile {
@@ -634,6 +644,11 @@ impl OpenAtkApp {
                         });
                     });
                 } else if let Some(ref hs) = d.headset_status.as_ref().filter(|hs| hs.battery.is_online) {
+                    // Specs row
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
                     let eq_name = match hs.eq_mode {
                         0 => "Game 1",
                         1 => "Game 2",
@@ -646,33 +661,19 @@ impl OpenAtkApp {
                         badge_chip(ui, &format!("EQ: {eq_name}"), pal.bg_elevated, pal.text_secondary);
                         badge_chip(ui, &format!("7.1: {s71}"), pal.bg_elevated, pal.text_secondary);
                         badge_chip(ui, &format!("Spatial: {sp}"), pal.bg_elevated, pal.text_secondary);
-                        if !use_web_driver {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if subtle_button(ui, icons::SETTINGS, &s.btn_device_settings, pal).clicked() {
-                                    jump_to_headset = Some(d.info.path_display.clone());
-                                }
-                            });
-                        }
                     });
-                } else if !use_web_driver {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if subtle_button(ui, icons::SETTINGS, &s.btn_device_settings, pal).clicked() {
-                            match d.info.kind {
-                                DeviceKind::Mouse => jump_to_mouse = Some(d.info.path_display.clone()),
-                                DeviceKind::Headset => jump_to_headset = Some(d.info.path_display.clone()),
-                            }
-                        }
-                    });
-                }
-
-                if use_web_driver {
-                    ui.add_space(4.0);
-                    if subtle_button(ui, icons::OPEN_EXT, &s.btn_change_device_settings, pal).clicked() {
-                        open_from_card = true;
-                    }
                 }
             });
-            ui.add_space(8.0);
+            if card_resp.clicked() {
+                if use_web_driver {
+                    open_from_card = true;
+                } else {
+                    match d.info.kind {
+                        DeviceKind::Mouse => jump_to_mouse = Some(d.info.path_display.clone()),
+                        DeviceKind::Headset => jump_to_headset = Some(d.info.path_display.clone()),
+                    }
+                }
+            }
         }
 
         if let Some(path) = jump_to_mouse {
@@ -1040,19 +1041,28 @@ impl OpenAtkApp {
         ui.add_space(8.0);
 
         section_card(ui, pal, |ui| {
-            ui.checkbox(&mut self.cfg_draft.auto_profile_enabled, &s.auto_enable);
+            if ui
+                .checkbox(&mut self.cfg_draft.auto_profile_enabled, &s.auto_enable)
+                .changed()
+            {
+                self.save_config();
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(&s.auto_default_mouse);
                 for p in 0..4u8 {
-                    if pill_button(ui, self.cfg_draft.default_mouse_profile == p, &format!("P{}", p + 1), pal).clicked() {
+                    if pill_button(ui, self.cfg_draft.default_mouse_profile == p, &format!("P{}", p + 1), pal).clicked()
+                        && self.cfg_draft.default_mouse_profile != p
+                    {
                         self.cfg_draft.default_mouse_profile = p;
+                        self.save_config();
                     }
                 }
             });
             ui.horizontal(|ui| {
                 ui.label(&s.auto_debounce);
-                accent_slider(ui, egui::Slider::new(&mut self.cfg_draft.debounce_ms, 100..=1500), pal);
+                let resp = accent_slider(ui, egui::Slider::new(&mut self.cfg_draft.debounce_ms, 100..=1500), pal);
+                self.handle_slider_autosave(&resp);
             });
             ui.label(
                 egui::RichText::new(s.fmt1(&s.auto_current_fg_tpl, &current_fg))
@@ -1070,10 +1080,18 @@ impl OpenAtkApp {
             if self.cfg_draft.rules.is_empty() {
                 ui.label(egui::RichText::new("-").color(pal.text_muted));
             }
+            let mut edit_idx = None;
             let mut remove_idx = None;
             for (idx, rule) in self.cfg_draft.rules.iter().enumerate() {
+                let is_editing = self.editing_rule_idx == Some(idx);
+                let stroke = if is_editing {
+                    egui::Stroke::new(1.2_f32, pal.accent)
+                } else {
+                    egui::Stroke::NONE
+                };
                 egui::Frame::none()
                     .fill(pal.bg_elevated)
+                    .stroke(stroke)
                     .rounding(7.0)
                     .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                     .show(ui, |ui| {
@@ -1094,21 +1112,45 @@ impl OpenAtkApp {
                                 {
                                     remove_idx = Some(idx);
                                 }
+                                let edit_color = if is_editing { pal.accent } else { pal.text_secondary };
+                                if ui
+                                    .add(egui::Button::new(icon_rich(icons::EDIT, 13.0).color(edit_color)).min_size(egui::vec2(26.0, 24.0)))
+                                    .on_hover_text(&s.btn_edit)
+                                    .clicked()
+                                {
+                                    edit_idx = Some(idx);
+                                }
                             });
                         });
                     });
             }
+            if let Some(i) = edit_idx {
+                self.start_editing_rule(i);
+            }
             if let Some(i) = remove_idx {
-                self.cfg_draft.rules.remove(i);
-                let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                let cleared_active_edit = remove_rule_with_edit_tracking(
+                    &mut self.cfg_draft.rules,
+                    &mut self.editing_rule_idx,
+                    i,
+                );
+                if cleared_active_edit {
+                    self.reset_rule_form();
+                }
+                self.save_config();
             }
         });
 
         ui.add_space(8.0);
 
-        // Add rule card
+        // Add / Edit rule card
+        let is_editing_rule = self.editing_rule_idx.is_some();
         section_card(ui, pal, |ui| {
-            ui.label(egui::RichText::new(&s.auto_add_heading).strong().color(pal.text_primary));
+            let heading = if is_editing_rule {
+                &s.auto_edit_heading
+            } else {
+                &s.auto_add_heading
+            };
+            ui.label(egui::RichText::new(heading).strong().color(pal.text_primary));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(&s.auto_rule_name);
@@ -1225,39 +1267,30 @@ impl OpenAtkApp {
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if icon_label_button(ui, icons::ADD, &s.btn_add_rule, pal).clicked()
-                    && !self.new_rule_exe.trim().is_empty()
-                {
-                    let name = if self.new_rule_name.trim().is_empty() {
-                        self.new_rule_exe.trim().to_string()
-                    } else {
-                        self.new_rule_name.trim().to_string()
-                    };
-                    self.cfg_draft.rules.push(ProfileRule {
-                        name,
-                        match_exe: self.new_rule_exe.trim().to_string(),
-                        mouse_profile: if self.new_rule_use_mouse {
-                            Some(self.new_rule_mouse_profile)
-                        } else {
-                            None
-                        },
-                        headset_eq: if self.new_rule_use_headset {
-                            Some(self.new_rule_headset_eq)
-                        } else {
-                            None
-                        },
-                    });
-                    self.new_rule_name.clear();
-                    self.new_rule_exe.clear();
-                    self.last_auto_rule_name = None;
-                    self.show_window_picker = false;
-                    let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if primary_button(ui, &s.btn_save_config, pal).clicked() {
-                        let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                let (btn_icon, btn_label) = if is_editing_rule {
+                    (icons::CHECK, &s.btn_save_rule)
+                } else {
+                    (icons::ADD, &s.btn_add_rule)
+                };
+                if icon_label_button(ui, btn_icon, btn_label, pal).clicked() {
+                    if let Some(rule) = build_profile_rule(
+                        &self.new_rule_name,
+                        &self.new_rule_exe,
+                        self.new_rule_use_mouse.then_some(self.new_rule_mouse_profile),
+                        self.new_rule_use_headset.then_some(self.new_rule_headset_eq),
+                    ) {
+                        upsert_rule_with_edit_tracking(
+                            &mut self.cfg_draft.rules,
+                            &mut self.editing_rule_idx,
+                            rule,
+                        );
+                        self.reset_rule_form();
+                        self.save_config();
                     }
-                });
+                }
+                if is_editing_rule && icon_label_button(ui, icons::CLOSE, &s.btn_cancel, pal).clicked() {
+                    self.reset_rule_form();
+                }
             });
         });
     }
@@ -1283,7 +1316,7 @@ impl OpenAtkApp {
                 }
                 if self.cfg_draft.theme != prev_theme {
                     self.sync_theme(ui.ctx(), true);
-                    let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                    self.save_config();
                 }
             });
 
@@ -1304,7 +1337,7 @@ impl OpenAtkApp {
                     i18n::reload_locales();
                 }
                 if self.cfg_draft.language != prev_lang {
-                    let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                    self.save_config();
                 }
             });
             if let Some(dir) = i18n::user_locales_dir() {
@@ -1320,22 +1353,30 @@ impl OpenAtkApp {
 
         // Card 2: Battery Alerts
         section_card(ui, pal, |ui| {
-            ui.checkbox(&mut self.cfg_draft.battery_alert.enabled, &s.settings_battery_enable);
+            if ui
+                .checkbox(&mut self.cfg_draft.battery_alert.enabled, &s.settings_battery_enable)
+                .changed()
+            {
+                self.save_config();
+            }
             ui.horizontal(|ui| {
                 ui.label(&s.settings_battery_threshold);
-                accent_slider(ui, egui::Slider::new(&mut self.cfg_draft.battery_alert.threshold, 5..=50), pal);
+                let resp = accent_slider(ui, egui::Slider::new(&mut self.cfg_draft.battery_alert.threshold, 5..=50), pal);
+                self.handle_slider_autosave(&resp);
             });
             ui.horizontal(|ui| {
                 ui.label(&s.settings_battery_span);
-                accent_slider(ui, egui::Slider::new(&mut self.cfg_draft.battery_alert.level_span, 1..=20), pal);
+                let resp = accent_slider(ui, egui::Slider::new(&mut self.cfg_draft.battery_alert.level_span, 1..=20), pal);
+                self.handle_slider_autosave(&resp);
             });
             ui.horizontal(|ui| {
                 ui.label(&s.settings_poll_interval);
-                accent_slider(
+                let resp = accent_slider(
                     ui,
                     egui::Slider::new(&mut self.cfg_draft.battery_alert.poll_interval_secs, 15..=600),
                     pal,
                 );
+                self.handle_slider_autosave(&resp);
             });
         });
 
@@ -1350,7 +1391,7 @@ impl OpenAtkApp {
                 if self.cfg_draft.use_web_driver && matches!(self.tab, Tab::Mouse | Tab::Headset) {
                     self.tab = Tab::Devices;
                 }
-                let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                self.save_config();
             }
             if self.cfg_draft.use_web_driver {
                 ui.indent("web_driver_sub_opts", |ui| {
@@ -1361,10 +1402,7 @@ impl OpenAtkApp {
                         )
                         .changed()
                     {
-                        let _ = self
-                            .backend
-                            .cmd_tx
-                            .send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                        self.save_config();
                     }
                 });
             }
@@ -1379,13 +1417,58 @@ impl OpenAtkApp {
                 }
             }
         });
+    }
 
-        ui.add_space(10.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            if primary_button(ui, &s.btn_save_config, pal).clicked() {
-                let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
-            }
-        });
+    fn save_config(&mut self) {
+        self.pending_config_save_at = None;
+        let _ = self.backend.cmd_tx.send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+    }
+
+    fn handle_slider_autosave(&mut self, resp: &egui::Response) {
+        if resp.changed() {
+            self.pending_config_save_at = Some(Instant::now());
+        }
+        if self.pending_config_save_at.is_some() && (resp.drag_stopped() || resp.lost_focus()) {
+            self.save_config();
+        }
+    }
+
+    fn flush_pending_config_save_if_due(&mut self) {
+        if self
+            .pending_config_save_at
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(300))
+        {
+            self.save_config();
+        }
+    }
+
+    fn start_editing_rule(&mut self, idx: usize) {
+        let Some(rule) = self.cfg_draft.rules.get(idx).cloned() else {
+            return;
+        };
+        self.editing_rule_idx = Some(idx);
+        self.new_rule_name = rule.name;
+        self.new_rule_exe = rule.match_exe;
+        self.new_rule_use_mouse = rule.mouse_profile.is_some();
+        self.new_rule_mouse_profile = rule
+            .mouse_profile
+            .unwrap_or(self.cfg_draft.default_mouse_profile);
+        self.new_rule_use_headset = rule.headset_eq.is_some();
+        self.new_rule_headset_eq = rule.headset_eq.unwrap_or(0);
+        self.last_auto_rule_name = None;
+        self.show_window_picker = false;
+    }
+
+    fn reset_rule_form(&mut self) {
+        self.editing_rule_idx = None;
+        self.new_rule_name.clear();
+        self.new_rule_exe.clear();
+        self.new_rule_mouse_profile = 1;
+        self.new_rule_use_mouse = true;
+        self.new_rule_headset_eq = 0;
+        self.new_rule_use_headset = false;
+        self.last_auto_rule_name = None;
+        self.show_window_picker = false;
     }
 
     fn apply_selected_exe(&mut self, exe_name: &str) {
@@ -1467,10 +1550,7 @@ impl OpenAtkApp {
         if should_open {
             if self.web_driver_dont_warn_draft {
                 self.cfg_draft.suppress_web_driver_warning = true;
-                let _ = self
-                    .backend
-                    .cmd_tx
-                    .send(WorkerCommand::SaveConfig(self.cfg_draft.clone()));
+                self.save_config();
             }
             self.show_web_driver_warning = false;
             self.launch_web_driver_url();
@@ -1641,6 +1721,78 @@ fn section_card(ui: &mut egui::Ui, pal: &Palette, add_contents: impl FnOnce(&mut
             ui.set_min_width(ui.available_width());
             add_contents(ui);
         });
+}
+
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp_u8 = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
+    egui::Color32::from_rgba_premultiplied(
+        lerp_u8(a.r(), b.r()),
+        lerp_u8(a.g(), b.g()),
+        lerp_u8(a.b(), b.b()),
+        lerp_u8(a.a(), b.a()),
+    )
+}
+
+fn clickable_device_card(
+    ui: &mut egui::Ui,
+    id_source: impl std::hash::Hash,
+    pal: &Palette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    // Reserve outer margin so the hover expansion never clips against ScrollArea or neighboring cards.
+    let outer_reserve = 4.0_f32;
+    egui::Frame::none()
+        .inner_margin(egui::Margin::same(outer_reserve))
+        .show(ui, |ui| {
+            let bg_idx = ui.painter().add(egui::Shape::Noop);
+            let resp = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(id_source)
+                        .sense(egui::Sense::click()),
+                    |ui| {
+                        // Prevent non-interactive labels from intercepting clicks meant for the card.
+                        ui.style_mut().interaction.selectable_labels = false;
+                        egui::Frame::none()
+                            .inner_margin(egui::Margin::same(14.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                add_contents(ui);
+                            });
+                    },
+                )
+                .response;
+
+            let is_hovered = resp.contains_pointer() && ui.ctx().dragged_id().is_none();
+            let is_pressed = is_hovered && resp.is_pointer_button_down_on();
+            let hover_t = ui
+                .ctx()
+                .animate_bool_with_time(resp.id.with("card_hover"), is_hovered, 0.12);
+            let press_t = ui
+                .ctx()
+                .animate_bool_with_time(resp.id.with("card_press"), is_pressed, 0.06);
+
+            let expand = 3.0_f32 * hover_t - 1.5_f32 * press_t;
+            let draw_rect = resp.rect.expand(expand);
+            let rounding = 10.0 + 1.0 * hover_t;
+            let fill = lerp_color(pal.bg_card, pal.bg_elevated, 0.25 * hover_t);
+            let stroke_col = lerp_color(pal.border_subtle, pal.accent, 0.45 * hover_t);
+            let stroke_w = 1.0 + 0.35 * hover_t;
+
+            ui.painter().set(
+                bg_idx,
+                egui::Shape::Rect(egui::epaint::RectShape::new(
+                    draw_rect,
+                    rounding,
+                    fill,
+                    egui::Stroke::new(stroke_w, stroke_col),
+                )),
+            );
+
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        })
+        .inner
 }
 
 fn nav_tab(ui: &mut egui::Ui, current: &mut Tab, target: Tab, icon: &str, label: &str, pal: &Palette) {
@@ -1908,6 +2060,67 @@ fn open_external_url(url: &str) -> Result<(), String> {
     }
 }
 
+fn build_profile_rule(
+    raw_name: &str,
+    raw_exe: &str,
+    mouse_profile: Option<u8>,
+    headset_eq: Option<u8>,
+) -> Option<ProfileRule> {
+    let exe = raw_exe.trim();
+    if exe.is_empty() {
+        return None;
+    }
+    let trimmed_name = raw_name.trim();
+    let name = if trimmed_name.is_empty() {
+        exe.to_string()
+    } else {
+        trimmed_name.to_string()
+    };
+    Some(ProfileRule {
+        name,
+        match_exe: exe.to_string(),
+        mouse_profile,
+        headset_eq,
+    })
+}
+
+fn upsert_rule_with_edit_tracking(
+    rules: &mut Vec<ProfileRule>,
+    editing_idx: &mut Option<usize>,
+    rule: ProfileRule,
+) {
+    if let Some(idx) = editing_idx.take() {
+        if let Some(slot) = rules.get_mut(idx) {
+            *slot = rule;
+            return;
+        }
+    }
+    rules.push(rule);
+}
+
+/// Removes a rule and keeps `editing_idx` aligned. Returns `true` if the rule being edited was removed.
+fn remove_rule_with_edit_tracking(
+    rules: &mut Vec<ProfileRule>,
+    editing_idx: &mut Option<usize>,
+    remove_idx: usize,
+) -> bool {
+    if remove_idx >= rules.len() {
+        return false;
+    }
+    rules.remove(remove_idx);
+    match *editing_idx {
+        Some(edit_idx) if edit_idx == remove_idx => {
+            *editing_idx = None;
+            true
+        }
+        Some(edit_idx) if edit_idx > remove_idx => {
+            *editing_idx = Some(edit_idx - 1);
+            false
+        }
+        _ => false,
+    }
+}
+
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let truncated: String = chars.by_ref().take(max_chars).collect();
@@ -1970,7 +2183,20 @@ fn install_fonts(ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::truncate_chars;
+    use super::{
+        build_profile_rule, remove_rule_with_edit_tracking, truncate_chars,
+        upsert_rule_with_edit_tracking,
+    };
+    use crate::config::ProfileRule;
+
+    fn sample_rule(name: &str, exe: &str) -> ProfileRule {
+        ProfileRule {
+            name: name.to_string(),
+            match_exe: exe.to_string(),
+            mouse_profile: Some(1),
+            headset_eq: None,
+        }
+    }
 
     #[test]
     fn test_truncate_chars_preserves_multibyte_boundaries() {
@@ -1978,5 +2204,58 @@ mod tests {
         assert_eq!(truncate_chars("가나다라마바", 3), "가나다...");
         assert_eq!(truncate_chars("abcdef", 6), "abcdef");
         assert_eq!(truncate_chars("abcdefg", 6), "abcdef...");
+    }
+
+    #[test]
+    fn test_build_profile_rule_validation_and_defaults() {
+        assert!(build_profile_rule("Name", "   ", Some(0), None).is_none());
+        let rule = build_profile_rule("  ", " game.exe ", Some(2), Some(1)).unwrap();
+        assert_eq!(rule.name, "game.exe");
+        assert_eq!(rule.match_exe, "game.exe");
+        assert_eq!(rule.mouse_profile, Some(2));
+        assert_eq!(rule.headset_eq, Some(1));
+    }
+
+    #[test]
+    fn test_upsert_rule_updates_existing_or_appends() {
+        let mut rules = vec![sample_rule("A", "a.exe"), sample_rule("B", "b.exe")];
+        let mut editing = Some(0);
+        upsert_rule_with_edit_tracking(
+            &mut rules,
+            &mut editing,
+            ProfileRule {
+                name: "A-edited".to_string(),
+                match_exe: "a2.exe".to_string(),
+                mouse_profile: None,
+                headset_eq: Some(2),
+            },
+        );
+        assert_eq!(editing, None);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].name, "A-edited");
+        assert_eq!(rules[0].match_exe, "a2.exe");
+        assert_eq!(rules[0].mouse_profile, None);
+        assert_eq!(rules[0].headset_eq, Some(2));
+
+        upsert_rule_with_edit_tracking(&mut rules, &mut editing, sample_rule("C", "c.exe"));
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[2].name, "C");
+    }
+
+    #[test]
+    fn test_remove_rule_tracks_editing_index() {
+        let mut rules = vec![
+            sample_rule("A", "a.exe"),
+            sample_rule("B", "b.exe"),
+            sample_rule("C", "c.exe"),
+        ];
+        let mut editing = Some(2);
+        assert!(!remove_rule_with_edit_tracking(&mut rules, &mut editing, 0));
+        assert_eq!(editing, Some(1));
+        assert_eq!(rules[1].name, "C");
+
+        assert!(remove_rule_with_edit_tracking(&mut rules, &mut editing, 1));
+        assert_eq!(editing, None);
+        assert_eq!(rules.len(), 1);
     }
 }

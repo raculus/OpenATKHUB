@@ -35,6 +35,7 @@ pub mod icons {
     pub const WARNING: &str = "\u{E7BA}";
     pub const WINDOW: &str = "\u{E737}";
     pub const ADD: &str = "\u{E710}";
+    pub const EDIT: &str = "\u{E70F}";
     pub const CHECK: &str = "\u{E73E}";
     pub const BACK: &str = "\u{E72B}";
     pub const WIN_MINIMIZE: &str = "\u{E921}";
@@ -297,6 +298,11 @@ pub fn apply_egui_theme(ctx: &egui::Context, dark: bool) {
     style.spacing.window_margin = egui::Margin::same(14.0);
     style.spacing.slider_width = 180.0;
     style.spacing.interact_size.y = 26.0;
+    style.spacing.scroll = egui::style::ScrollStyle {
+        bar_width: 6.0,
+        bar_inner_margin: 6.0,
+        ..egui::style::ScrollStyle::solid()
+    };
     ctx.set_style(style);
 }
 
