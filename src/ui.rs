@@ -17,13 +17,19 @@ use crate::tray::{
 };
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::cell::Cell;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, IsZoomed, SetWindowLongPtrW, GWLP_WNDPROC, SET_WINDOW_POS_FLAGS, SWP_NOMOVE,
+    SWP_NOSIZE, SW_SHOWNORMAL, WINDOWPOS, WM_DPICHANGED, WM_NCDESTROY, WM_WINDOWPOSCHANGING,
+    WNDPROC,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -212,6 +218,7 @@ impl OpenAtkApp {
         theme::apply_egui_theme(&cc.egui_ctx, dark);
         theme::set_dwm_dark_mode(hwnd_raw, dark);
         theme::set_dwm_popup_style(hwnd_raw, dark);
+        install_dpi_drag_fix(hwnd_raw);
 
         backend.set_ui_context(cc.egui_ctx.clone());
         backend.set_ui_visible(!start_minimized);
@@ -2729,15 +2736,124 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+static DPI_FIX_HWND: AtomicIsize = AtomicIsize::new(0);
+static DPI_FIX_ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    static PENDING_DPI_SUGGESTED_RECT: Cell<Option<RECT>> = const { Cell::new(None) };
+}
+
+fn is_valid_dpi_rect(rect: &RECT) -> bool {
+    rect.right > rect.left && rect.bottom > rect.top
+}
+
+fn apply_suggested_rect_to_windowpos(wp: &mut WINDOWPOS, suggested: RECT) -> bool {
+    if !is_valid_dpi_rect(&suggested) {
+        return false;
+    }
+    if (wp.flags & (SWP_NOMOVE | SWP_NOSIZE)) != SET_WINDOW_POS_FLAGS(0) {
+        return false;
+    }
+    wp.x = suggested.left;
+    wp.y = suggested.top;
+    wp.cx = suggested.right - suggested.left;
+    wp.cy = suggested.bottom - suggested.top;
+    true
+}
+
+struct PendingDpiRectGuard;
+
+impl Drop for PendingDpiRectGuard {
+    fn drop(&mut self) {
+        PENDING_DPI_SUGGESTED_RECT.with(|cell| cell.set(None));
+    }
+}
+
+unsafe extern "system" fn dpi_fix_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let orig_raw = DPI_FIX_ORIG_WNDPROC.load(Ordering::Acquire);
+    let orig_proc: WNDPROC = if orig_raw != 0 {
+        Some(std::mem::transmute(orig_raw))
+    } else {
+        None
+    };
+
+    match msg {
+        WM_DPICHANGED => {
+            // winit's WM_DPICHANGED overrides Windows' suggested_rect with its own
+            // bias/nudge + SetWindowPos, which causes DPI ping-pong and cursor teleporting
+            // when dragging across monitors with different scale factors. Let winit run
+            // its ScaleFactorChanged bookkeeping, but steer its SetWindowPos back to
+            // Windows' suggested_rect during WM_WINDOWPOSCHANGING.
+            let _guard = PendingDpiRectGuard;
+            if !IsZoomed(hwnd).as_bool() && lparam.0 != 0 {
+                let suggested = *(lparam.0 as *const RECT);
+                if is_valid_dpi_rect(&suggested) {
+                    PENDING_DPI_SUGGESTED_RECT.with(|cell| cell.set(Some(suggested)));
+                }
+            }
+            CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam)
+        }
+        WM_WINDOWPOSCHANGING => {
+            if let Some(suggested) = PENDING_DPI_SUGGESTED_RECT.with(|cell| cell.get()) {
+                if lparam.0 != 0 {
+                    let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                    if apply_suggested_rect_to_windowpos(wp, suggested) {
+                        PENDING_DPI_SUGGESTED_RECT.with(|cell| cell.set(None));
+                    }
+                }
+            }
+            CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam)
+        }
+        WM_NCDESTROY => {
+            let res = CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam);
+            if DPI_FIX_HWND.load(Ordering::Acquire) == hwnd.0 as isize {
+                if orig_raw != 0 {
+                    let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig_raw);
+                }
+                DPI_FIX_HWND.store(0, Ordering::Release);
+                DPI_FIX_ORIG_WNDPROC.store(0, Ordering::Release);
+            }
+            res
+        }
+        _ => CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam),
+    }
+}
+
+fn install_dpi_drag_fix(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let self_proc = dpi_fix_wnd_proc as *const () as usize as isize;
+    if DPI_FIX_HWND.load(Ordering::Acquire) == hwnd_raw {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, self_proc) };
+    if prev != 0 && prev != self_proc {
+        DPI_FIX_HWND.store(hwnd_raw, Ordering::Release);
+        DPI_FIX_ORIG_WNDPROC.store(prev, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        build_profile_rule, find_rule_index_by_name, headset_eq_label, headset_eq_options,
-        remove_rule_exe_with_edit_tracking, remove_rule_with_edit_tracking, truncate_chars,
-        upsert_rule_with_edit_tracking, ContinuousEditTracker, EditAction, WidgetInteraction,
+        apply_suggested_rect_to_windowpos, build_profile_rule, find_rule_index_by_name,
+        headset_eq_label, headset_eq_options, remove_rule_exe_with_edit_tracking,
+        remove_rule_with_edit_tracking, truncate_chars, upsert_rule_with_edit_tracking,
+        ContinuousEditTracker, EditAction, WidgetInteraction,
     };
     use crate::config::ProfileRule;
     use crate::i18n;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SET_WINDOW_POS_FLAGS, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS,
+    };
 
     fn sample_rule(name: &str, exes: &[&str]) -> ProfileRule {
         ProfileRule {
@@ -3043,5 +3159,62 @@ mod tests {
         assert_eq!(headset_eq_label(1, &en), "Game");
         assert_eq!(headset_eq_label(2, &en), "Custom");
         assert_eq!(headset_eq_label(99, &en), "Unknown");
+    }
+
+    #[test]
+    fn test_apply_suggested_dpi_rect_updates_move_size_windowpos() {
+        let mut wp = WINDOWPOS {
+            x: 10,
+            y: 20,
+            cx: 500,
+            cy: 400,
+            flags: SET_WINDOW_POS_FLAGS(0),
+            ..Default::default()
+        };
+        let suggested = RECT {
+            left: 1920,
+            top: 100,
+            right: 2660,
+            bottom: 680,
+        };
+        assert!(apply_suggested_rect_to_windowpos(&mut wp, suggested));
+        assert_eq!((wp.x, wp.y, wp.cx, wp.cy), (1920, 100, 740, 580));
+    }
+
+    #[test]
+    fn test_apply_suggested_dpi_rect_ignores_nomove_nosize_or_invalid_rect() {
+        let mut wp_frame_only = WINDOWPOS {
+            x: 10,
+            y: 20,
+            cx: 500,
+            cy: 400,
+            flags: SWP_NOMOVE | SWP_NOSIZE,
+            ..Default::default()
+        };
+        let valid = RECT {
+            left: 100,
+            top: 100,
+            right: 840,
+            bottom: 680,
+        };
+        assert!(!apply_suggested_rect_to_windowpos(&mut wp_frame_only, valid));
+        assert_eq!((wp_frame_only.x, wp_frame_only.y, wp_frame_only.cx, wp_frame_only.cy), (10, 20, 500, 400));
+
+        let mut wp_move = WINDOWPOS {
+            x: 10,
+            y: 20,
+            cx: 500,
+            cy: 400,
+            flags: SET_WINDOW_POS_FLAGS(0),
+            ..Default::default()
+        };
+        let invalid = RECT {
+            left: 100,
+            top: 100,
+            right: 100,
+            bottom: 680,
+        };
+        assert!(!apply_suggested_rect_to_windowpos(&mut wp_move, invalid));
+        assert_eq!((wp_move.x, wp_move.y, wp_move.cx, wp_move.cy), (10, 20, 500, 400));
     }
 }
