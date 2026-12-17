@@ -1,6 +1,9 @@
 use crate::app_icon;
 use crate::autostart;
-use crate::config::{AppConfig, ProfileRule, ThemeMode, WEB_DRIVER_URL};
+use crate::config::{
+    merge_unique_exes, parse_exe_entries, push_unique_exe, AppConfig, ProfileRule, ThemeMode,
+    WEB_DRIVER_URL,
+};
 use crate::i18n::{self, Strings};
 use crate::monitor::{self, ActiveWindowInfo};
 use crate::protocol::bolutek::HeadsetStatus;
@@ -165,7 +168,8 @@ pub struct OpenAtkApp {
     cfg_edit: ContinuousEditTracker,
     editing_rule_idx: Option<usize>,
     new_rule_name: String,
-    new_rule_exe: String,
+    new_rule_exes: Vec<String>,
+    new_rule_exe_input: String,
     new_rule_mouse_profile: u8,
     new_rule_use_mouse: bool,
     new_rule_headset_eq: u8,
@@ -241,7 +245,8 @@ impl OpenAtkApp {
             cfg_edit: ContinuousEditTracker::default(),
             editing_rule_idx: None,
             new_rule_name: String::new(),
-            new_rule_exe: String::new(),
+            new_rule_exes: Vec::new(),
+            new_rule_exe_input: String::new(),
             new_rule_mouse_profile: 1,
             new_rule_use_mouse: true,
             new_rule_headset_eq: 0,
@@ -1282,6 +1287,7 @@ impl OpenAtkApp {
             }
             let mut edit_idx = None;
             let mut remove_idx = None;
+            let mut remove_exe: Option<(usize, usize)> = None;
             for (idx, rule) in self.cfg_draft.rules.iter().enumerate() {
                 let is_editing = self.editing_rule_idx == Some(idx);
                 let stroke = if is_editing {
@@ -1297,7 +1303,6 @@ impl OpenAtkApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(&rule.name).strong().color(pal.text_primary));
-                            ui.label(egui::RichText::new(&rule.match_exe).size(12.0).color(pal.text_muted));
                             if let Some(p) = rule.mouse_profile {
                                 badge_chip(ui, &s.fmt1(&s.auto_rule_mouse_tpl, &(p + 1)), pal.accent_soft, pal.accent_text);
                             }
@@ -1327,7 +1332,53 @@ impl OpenAtkApp {
                                 }
                             });
                         });
+                        if !rule.match_exes.is_empty() {
+                            ui.add_space(4.0);
+                            let can_remove_single = rule.match_exes.len() > 1;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                                for (exe_idx, exe) in rule.match_exes.iter().enumerate() {
+                                    egui::Frame::none()
+                                        .fill(pal.bg_card)
+                                        .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
+                                        .rounding(6.0)
+                                        .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                ui.label(egui::RichText::new(exe).size(11.5).color(pal.text_secondary));
+                                                if can_remove_single
+                                                    && ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                icon_rich(icons::CLOSE, 9.5).color(pal.text_muted),
+                                                            )
+                                                            .frame(false)
+                                                            .min_size(egui::vec2(14.0, 14.0)),
+                                                        )
+                                                        .on_hover_text(&s.auto_remove_exe_tip)
+                                                        .clicked()
+                                                {
+                                                    remove_exe = Some((idx, exe_idx));
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                        }
                     });
+            }
+            if let Some((rule_idx, exe_idx)) = remove_exe {
+                let removed = remove_rule_exe_with_edit_tracking(
+                    &mut self.cfg_draft.rules,
+                    &mut self.new_rule_exes,
+                    self.editing_rule_idx,
+                    rule_idx,
+                    exe_idx,
+                );
+                if removed {
+                    self.save_config();
+                }
             }
             if let Some(i) = edit_idx {
                 self.start_editing_rule(i);
@@ -1349,6 +1400,12 @@ impl OpenAtkApp {
 
         // Add / Edit rule card
         let is_editing_rule = self.editing_rule_idx.is_some();
+        let merge_target = if !is_editing_rule {
+            find_rule_index_by_name(&self.cfg_draft.rules, &self.new_rule_name)
+                .map(|idx| (idx, self.cfg_draft.rules[idx].name.clone()))
+        } else {
+            None
+        };
         section_card(ui, pal, |ui| {
             let heading = if is_editing_rule {
                 &s.auto_edit_heading
@@ -1361,13 +1418,38 @@ impl OpenAtkApp {
                 ui.label(&s.auto_rule_name);
                 ui.text_edit_singleline(&mut self.new_rule_name);
             });
-            ui.horizontal(|ui| {
+            if let Some((target_idx, ref target_name)) = merge_target {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(s.fmt1(&s.auto_merge_existing_hint_tpl, target_name))
+                            .size(11.5)
+                            .color(pal.accent_text),
+                    );
+                    if subtle_button(ui, icons::EDIT, &s.btn_edit, pal).clicked() {
+                        self.start_editing_rule(target_idx);
+                    }
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
                 ui.label(&s.auto_rule_exe);
-                ui.text_edit_singleline(&mut self.new_rule_exe);
+                let exe_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_rule_exe_input)
+                        .hint_text(&s.auto_rule_exe_hint),
+                );
+                if exe_resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !self.new_rule_exe_input.trim().is_empty()
+                {
+                    self.commit_exe_input();
+                    exe_resp.request_focus();
+                }
+                if subtle_button(ui, icons::ADD, &s.btn_add_exe, pal).clicked() {
+                    self.commit_exe_input();
+                }
                 if subtle_button(ui, icons::FOLDER, &s.btn_browse, pal).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Executable", &["exe"]).pick_file() {
                         if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-                            self.apply_selected_exe(fname);
+                            self.add_exe_to_draft(fname);
                         }
                     }
                 }
@@ -1384,6 +1466,45 @@ impl OpenAtkApp {
                     }
                 }
             });
+
+            if !self.new_rule_exes.is_empty() {
+                ui.add_space(4.0);
+                let mut remove_draft_idx: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                    for (idx, exe) in self.new_rule_exes.iter().enumerate() {
+                        egui::Frame::none()
+                            .fill(pal.bg_elevated)
+                            .stroke(egui::Stroke::new(1.0_f32, pal.border))
+                            .rounding(6.0)
+                            .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(egui::RichText::new(exe).size(12.0).color(pal.text_primary));
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                icon_rich(icons::CLOSE, 10.0).color(pal.text_muted),
+                                            )
+                                            .frame(false)
+                                            .min_size(egui::vec2(14.0, 14.0)),
+                                        )
+                                        .on_hover_text(&s.auto_remove_exe_tip)
+                                        .clicked()
+                                    {
+                                        remove_draft_idx = Some(idx);
+                                    }
+                                });
+                            });
+                    }
+                });
+                if let Some(idx) = remove_draft_idx {
+                    if idx < self.new_rule_exes.len() {
+                        self.new_rule_exes.remove(idx);
+                    }
+                }
+            }
 
             if self.show_window_picker {
                 ui.add_space(4.0);
@@ -1412,7 +1533,7 @@ impl OpenAtkApp {
                         ui.add_space(4.0);
 
                         let filter = self.window_picker_filter.trim().to_ascii_lowercase();
-                        let mut selected_exe: Option<String> = None;
+                        let mut toggled_exe: Option<String> = None;
 
                         egui::ScrollArea::vertical()
                             .id_salt("active_window_picker_scroll")
@@ -1429,12 +1550,12 @@ impl OpenAtkApp {
                                     shown += 1;
                                     let display_title = truncate_chars(&win.title, 48);
                                     let label = format!("{display_title} ({})", win.exe_name);
-                                    let is_selected = self.new_rule_exe.eq_ignore_ascii_case(&win.exe_name);
+                                    let is_selected = self.has_draft_exe(&win.exe_name);
                                     let resp = ui
                                         .selectable_label(is_selected, label)
                                         .on_hover_text(&win.exe_path);
                                     if resp.clicked() {
-                                        selected_exe = Some(win.exe_name.clone());
+                                        toggled_exe = Some(win.exe_name.clone());
                                     }
                                 }
                                 if shown == 0 {
@@ -1442,57 +1563,63 @@ impl OpenAtkApp {
                                 }
                             });
 
-                        if let Some(exe) = selected_exe {
-                            self.apply_selected_exe(&exe);
-                            self.show_window_picker = false;
+                        if let Some(exe) = toggled_exe {
+                            self.toggle_draft_exe(&exe);
                         }
                     });
             }
 
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.new_rule_use_mouse, &s.auto_use_mouse);
-                if self.new_rule_use_mouse {
-                    for p in 0..4u8 {
-                        if pill_button(ui, self.new_rule_mouse_profile == p, &format!("P{}", p + 1), pal).clicked() {
-                            self.new_rule_mouse_profile = p;
+            ui.add_enabled_ui(merge_target.is_none(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.new_rule_use_mouse, &s.auto_use_mouse);
+                    if self.new_rule_use_mouse {
+                        for p in 0..4u8 {
+                            if pill_button(ui, self.new_rule_mouse_profile == p, &format!("P{}", p + 1), pal).clicked() {
+                                self.new_rule_mouse_profile = p;
+                            }
                         }
                     }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.new_rule_use_headset, &s.auto_use_headset);
-                if self.new_rule_use_headset {
-                    for (eq, lbl) in headset_eq_options(&s) {
-                        if pill_button(ui, self.new_rule_headset_eq == eq, lbl, pal).clicked() {
-                            self.new_rule_headset_eq = eq;
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.new_rule_use_headset, &s.auto_use_headset);
+                    if self.new_rule_use_headset {
+                        for (eq, lbl) in headset_eq_options(&s) {
+                            if pill_button(ui, self.new_rule_headset_eq == eq, lbl, pal).clicked() {
+                                self.new_rule_headset_eq = eq;
+                            }
                         }
                     }
-                }
+                });
             });
 
             ui.add_space(6.0);
+            let can_submit =
+                !self.new_rule_exes.is_empty() || !parse_exe_entries(&self.new_rule_exe_input).is_empty();
             ui.horizontal(|ui| {
                 let (btn_icon, btn_label) = if is_editing_rule {
                     (icons::CHECK, &s.btn_save_rule)
                 } else {
                     (icons::ADD, &s.btn_add_rule)
                 };
-                if icon_label_button(ui, btn_icon, btn_label, pal).clicked() {
-                    if let Some(rule) = build_profile_rule(
-                        &self.new_rule_name,
-                        &self.new_rule_exe,
-                        self.new_rule_use_mouse.then_some(self.new_rule_mouse_profile),
-                        self.new_rule_use_headset.then_some(self.new_rule_headset_eq),
-                    ) {
-                        upsert_rule_with_edit_tracking(
-                            &mut self.cfg_draft.rules,
-                            &mut self.editing_rule_idx,
-                            rule,
-                        );
-                        self.reset_rule_form();
-                        self.save_config();
+                ui.add_enabled_ui(can_submit, |ui| {
+                    if icon_label_button(ui, btn_icon, btn_label, pal).clicked() {
+                        if let Some(rule) = build_profile_rule(
+                            &self.new_rule_name,
+                            &self.new_rule_exes,
+                            &self.new_rule_exe_input,
+                            self.new_rule_use_mouse.then_some(self.new_rule_mouse_profile),
+                            self.new_rule_use_headset.then_some(self.new_rule_headset_eq),
+                        ) {
+                            upsert_rule_with_edit_tracking(
+                                &mut self.cfg_draft.rules,
+                                &mut self.editing_rule_idx,
+                                rule,
+                            );
+                            self.reset_rule_form();
+                            self.save_config();
+                        }
                     }
-                }
+                });
                 if is_editing_rule && icon_label_button(ui, icons::CLOSE, &s.btn_cancel, pal).clicked() {
                     self.reset_rule_form();
                 }
@@ -1699,7 +1826,8 @@ impl OpenAtkApp {
         };
         self.editing_rule_idx = Some(idx);
         self.new_rule_name = rule.name;
-        self.new_rule_exe = rule.match_exe;
+        self.new_rule_exes = rule.match_exes;
+        self.new_rule_exe_input.clear();
         self.new_rule_use_mouse = rule.mouse_profile.is_some();
         self.new_rule_mouse_profile = rule
             .mouse_profile
@@ -1713,7 +1841,8 @@ impl OpenAtkApp {
     fn reset_rule_form(&mut self) {
         self.editing_rule_idx = None;
         self.new_rule_name.clear();
-        self.new_rule_exe.clear();
+        self.new_rule_exes.clear();
+        self.new_rule_exe_input.clear();
         self.new_rule_mouse_profile = 1;
         self.new_rule_use_mouse = true;
         self.new_rule_headset_eq = 0;
@@ -1722,8 +1851,7 @@ impl OpenAtkApp {
         self.show_window_picker = false;
     }
 
-    fn apply_selected_exe(&mut self, exe_name: &str) {
-        self.new_rule_exe = exe_name.to_string();
+    fn maybe_autofill_rule_name(&mut self, exe_name: &str) {
         let stem = Path::new(exe_name)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1731,9 +1859,45 @@ impl OpenAtkApp {
             .to_string();
         let can_autofill_name = self.new_rule_name.trim().is_empty()
             || self.last_auto_rule_name.as_deref() == Some(self.new_rule_name.trim());
-        if can_autofill_name {
+        if can_autofill_name && self.new_rule_exes.is_empty() {
             self.new_rule_name = stem.clone();
             self.last_auto_rule_name = Some(stem);
+        }
+    }
+
+    fn add_exe_to_draft(&mut self, exe_name: &str) {
+        self.maybe_autofill_rule_name(exe_name);
+        push_unique_exe(&mut self.new_rule_exes, exe_name);
+    }
+
+    fn commit_exe_input(&mut self) {
+        let entries = parse_exe_entries(&self.new_rule_exe_input);
+        if let Some(first) = entries.first() {
+            self.maybe_autofill_rule_name(first);
+        }
+        merge_unique_exes(&mut self.new_rule_exes, entries);
+        self.new_rule_exe_input.clear();
+    }
+
+    fn has_draft_exe(&self, exe_name: &str) -> bool {
+        self.new_rule_exes
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(exe_name))
+            || parse_exe_entries(&self.new_rule_exe_input)
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(exe_name))
+    }
+
+    fn toggle_draft_exe(&mut self, exe_name: &str) {
+        if self
+            .new_rule_exes
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(exe_name))
+        {
+            self.new_rule_exes
+                .retain(|e| !e.eq_ignore_ascii_case(exe_name));
+        } else {
+            self.add_exe_to_draft(exe_name);
         }
     }
 
@@ -2338,25 +2502,40 @@ fn headset_eq_options(s: &Strings) -> [(u8, &str); 3] {
     ]
 }
 
+fn find_rule_index_by_name(rules: &[ProfileRule], raw_name: &str) -> Option<usize> {
+    let target = raw_name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    rules
+        .iter()
+        .position(|r| r.name.trim().eq_ignore_ascii_case(target))
+}
+
 fn build_profile_rule(
     raw_name: &str,
-    raw_exe: &str,
+    exes: &[String],
+    raw_exe_input: &str,
     mouse_profile: Option<u8>,
     headset_eq: Option<u8>,
 ) -> Option<ProfileRule> {
-    let exe = raw_exe.trim();
-    if exe.is_empty() {
+    let mut match_exes = Vec::new();
+    for exe in exes {
+        push_unique_exe(&mut match_exes, exe);
+    }
+    merge_unique_exes(&mut match_exes, parse_exe_entries(raw_exe_input));
+    if match_exes.is_empty() {
         return None;
     }
     let trimmed_name = raw_name.trim();
     let name = if trimmed_name.is_empty() {
-        exe.to_string()
+        match_exes[0].clone()
     } else {
         trimmed_name.to_string()
     };
     Some(ProfileRule {
         name,
-        match_exe: exe.to_string(),
+        match_exes,
         mouse_profile,
         headset_eq,
     })
@@ -2368,12 +2547,51 @@ fn upsert_rule_with_edit_tracking(
     rule: ProfileRule,
 ) {
     if let Some(idx) = editing_idx.take() {
-        if let Some(slot) = rules.get_mut(idx) {
-            *slot = rule;
+        if idx < rules.len() {
+            if let Some(other_idx) = rules
+                .iter()
+                .enumerate()
+                .position(|(i, r)| i != idx && r.name.trim().eq_ignore_ascii_case(rule.name.trim()))
+            {
+                let mut merged = rules[other_idx].match_exes.clone();
+                merge_unique_exes(&mut merged, rule.match_exes);
+                rules[other_idx].match_exes = merged;
+                rules[other_idx].mouse_profile = rule.mouse_profile;
+                rules[other_idx].headset_eq = rule.headset_eq;
+                remove_rule_with_edit_tracking(rules, editing_idx, idx);
+            } else {
+                rules[idx] = rule;
+            }
             return;
         }
     }
+
+    if let Some(existing_idx) = find_rule_index_by_name(rules, &rule.name) {
+        merge_unique_exes(&mut rules[existing_idx].match_exes, rule.match_exes);
+        return;
+    }
+
     rules.push(rule);
+}
+
+fn remove_rule_exe_with_edit_tracking(
+    rules: &mut [ProfileRule],
+    draft_exes: &mut Vec<String>,
+    editing_idx: Option<usize>,
+    rule_idx: usize,
+    exe_idx: usize,
+) -> bool {
+    let Some(rule) = rules.get_mut(rule_idx) else {
+        return false;
+    };
+    if rule.match_exes.len() <= 1 || exe_idx >= rule.match_exes.len() {
+        return false;
+    }
+    let removed = rule.match_exes.remove(exe_idx);
+    if editing_idx == Some(rule_idx) {
+        draft_exes.retain(|e| !e.eq_ignore_ascii_case(&removed));
+    }
+    true
 }
 
 /// Removes a rule and keeps `editing_idx` aligned. Returns `true` if the rule being edited was removed.
@@ -2462,17 +2680,17 @@ fn install_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_profile_rule, headset_eq_label, headset_eq_options, remove_rule_with_edit_tracking,
-        truncate_chars, upsert_rule_with_edit_tracking, ContinuousEditTracker, EditAction,
-        WidgetInteraction,
+        build_profile_rule, find_rule_index_by_name, headset_eq_label, headset_eq_options,
+        remove_rule_exe_with_edit_tracking, remove_rule_with_edit_tracking, truncate_chars,
+        upsert_rule_with_edit_tracking, ContinuousEditTracker, EditAction, WidgetInteraction,
     };
     use crate::config::ProfileRule;
     use crate::i18n;
 
-    fn sample_rule(name: &str, exe: &str) -> ProfileRule {
+    fn sample_rule(name: &str, exes: &[&str]) -> ProfileRule {
         ProfileRule {
             name: name.to_string(),
-            match_exe: exe.to_string(),
+            match_exes: exes.iter().map(|s| (*s).to_string()).collect(),
             mouse_profile: Some(1),
             headset_eq: None,
         }
@@ -2488,46 +2706,90 @@ mod tests {
 
     #[test]
     fn test_build_profile_rule_validation_and_defaults() {
-        assert!(build_profile_rule("Name", "   ", Some(0), None).is_none());
-        let rule = build_profile_rule("  ", " game.exe ", Some(2), Some(1)).unwrap();
-        assert_eq!(rule.name, "game.exe");
-        assert_eq!(rule.match_exe, "game.exe");
+        assert!(build_profile_rule("Name", &[], "   ", Some(0), None).is_none());
+        let rule = build_profile_rule("  ", &[], " overwatch, apex , overwatch ", Some(2), Some(1)).unwrap();
+        assert_eq!(rule.name, "overwatch");
+        assert_eq!(rule.match_exes, vec!["overwatch", "apex"]);
         assert_eq!(rule.mouse_profile, Some(2));
         assert_eq!(rule.headset_eq, Some(1));
+
+        let combined = build_profile_rule(
+            "FPS",
+            &["overwatch.exe".to_string()],
+            "apex.exe, OVERWATCH.EXE",
+            Some(1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(combined.name, "FPS");
+        assert_eq!(combined.match_exes, vec!["overwatch.exe", "apex.exe"]);
     }
 
     #[test]
-    fn test_upsert_rule_updates_existing_or_appends() {
-        let mut rules = vec![sample_rule("A", "a.exe"), sample_rule("B", "b.exe")];
-        let mut editing = Some(0);
+    fn test_upsert_rule_merges_same_name_and_updates_edits() {
+        let mut rules = vec![sample_rule("FPS", &["overwatch"]), sample_rule("MOBA", &["lol"])];
+        let mut editing = None;
+
+        // Adding with same name (case-insensitive) merges processes and preserves existing settings
         upsert_rule_with_edit_tracking(
             &mut rules,
             &mut editing,
             ProfileRule {
-                name: "A-edited".to_string(),
-                match_exe: "a2.exe".to_string(),
+                name: "fps".to_string(),
+                match_exes: vec!["apex".to_string(), "OVERWATCH".to_string()],
+                mouse_profile: Some(3),
+                headset_eq: Some(2),
+            },
+        );
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].name, "FPS");
+        assert_eq!(rules[0].match_exes, vec!["overwatch", "apex"]);
+        assert_eq!(rules[0].mouse_profile, Some(1));
+        assert_eq!(rules[0].headset_eq, None);
+
+        // Editing updates rule in place
+        editing = Some(0);
+        upsert_rule_with_edit_tracking(
+            &mut rules,
+            &mut editing,
+            ProfileRule {
+                name: "FPS-edited".to_string(),
+                match_exes: vec!["overwatch".to_string(), "valorant".to_string()],
                 mouse_profile: None,
                 headset_eq: Some(2),
             },
         );
         assert_eq!(editing, None);
         assert_eq!(rules.len(), 2);
-        assert_eq!(rules[0].name, "A-edited");
-        assert_eq!(rules[0].match_exe, "a2.exe");
+        assert_eq!(rules[0].name, "FPS-edited");
+        assert_eq!(rules[0].match_exes, vec!["overwatch", "valorant"]);
         assert_eq!(rules[0].mouse_profile, None);
         assert_eq!(rules[0].headset_eq, Some(2));
 
-        upsert_rule_with_edit_tracking(&mut rules, &mut editing, sample_rule("C", "c.exe"));
-        assert_eq!(rules.len(), 3);
-        assert_eq!(rules[2].name, "C");
+        // Renaming edited rule to another existing profile merges them cleanly
+        editing = Some(1);
+        upsert_rule_with_edit_tracking(
+            &mut rules,
+            &mut editing,
+            ProfileRule {
+                name: "FPS-edited".to_string(),
+                match_exes: vec!["apex".to_string()],
+                mouse_profile: Some(2),
+                headset_eq: Some(1),
+            },
+        );
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].match_exes, vec!["overwatch", "valorant", "apex"]);
+        assert_eq!(rules[0].mouse_profile, Some(2));
+        assert_eq!(rules[0].headset_eq, Some(1));
     }
 
     #[test]
     fn test_remove_rule_tracks_editing_index() {
         let mut rules = vec![
-            sample_rule("A", "a.exe"),
-            sample_rule("B", "b.exe"),
-            sample_rule("C", "c.exe"),
+            sample_rule("A", &["a.exe"]),
+            sample_rule("B", &["b.exe"]),
+            sample_rule("C", &["c.exe"]),
         ];
         let mut editing = Some(2);
         assert!(!remove_rule_with_edit_tracking(&mut rules, &mut editing, 0));
@@ -2537,6 +2799,34 @@ mod tests {
         assert!(remove_rule_with_edit_tracking(&mut rules, &mut editing, 1));
         assert_eq!(editing, None);
         assert_eq!(rules.len(), 1);
+    }
+
+    #[test]
+    fn test_remove_single_exe_from_rule_keeps_at_least_one_and_syncs_draft() {
+        let mut rules = vec![sample_rule("FPS", &["overwatch", "apex"])];
+        let mut draft_exes = vec!["overwatch".to_string(), "apex".to_string()];
+
+        assert!(remove_rule_exe_with_edit_tracking(
+            &mut rules,
+            &mut draft_exes,
+            Some(0),
+            0,
+            0
+        ));
+        assert_eq!(rules[0].match_exes, vec!["apex"]);
+        assert_eq!(draft_exes, vec!["apex"]);
+
+        // Cannot remove the last remaining process from a rule card directly
+        assert!(!remove_rule_exe_with_edit_tracking(
+            &mut rules,
+            &mut draft_exes,
+            Some(0),
+            0,
+            0
+        ));
+        assert_eq!(rules[0].match_exes, vec!["apex"]);
+        assert_eq!(find_rule_index_by_name(&rules, " fps "), Some(0));
+        assert_eq!(find_rule_index_by_name(&rules, "   "), None);
     }
 
     #[test]
