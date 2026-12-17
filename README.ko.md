@@ -1,8 +1,16 @@
 [English](README.md) | 한국어
 
 # OpenATKHUB
+  <img src="./icon.png" width="20%" alt="아이콘" />
 
 Windows용 **ATK HUB**를 대체하기 위해 Rust로 제작된 경량 오픈소스 유틸리티입니다.
+
+## 스크린샷
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/bcbf3007-aef5-4e4a-8aeb-7c8a75c260cd" width="32%" alt="앱 스크린샷 1" />
+  <img src="https://github.com/user-attachments/assets/67851182-5b75-41dd-aabf-3eca12b9178e" width="32%" alt="앱 스크린샷 2" />
+  <img src="https://github.com/user-attachments/assets/eecf122e-9735-4f4f-9875-978cdd1be173" width="32%" alt="앱 스크린샷 3" />
+</p>
 
 ## 주요 특징
 - **가볍고 빠른 실행**: 단일 네이티브 실행 파일로 동작하며, 별도의 백그라운드 서비스나 무거운 웹 런타임 없이 최소한의 리소스만 사용합니다.
