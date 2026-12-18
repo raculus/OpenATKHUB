@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 mod app_icon;
 mod autostart;
 mod config;
@@ -15,7 +17,29 @@ use protocol::bolutek::BolutekClient;
 use protocol::compx::CompxClient;
 use protocol::{discover_devices, DeviceKind, ProtocolKind};
 
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
 fn run_cli(args: &[String]) -> Option<i32> {
+    let is_cli = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--scan" | "--status" | "--set-profile" | "--set-eq"
+        )
+    });
+    if !is_cli {
+        return None;
+    }
+    attach_parent_console();
+
     if args.iter().any(|a| a == "--scan") {
         match discover_devices() {
             Ok(list) => {
